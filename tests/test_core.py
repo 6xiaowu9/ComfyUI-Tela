@@ -28,14 +28,11 @@ class PreviewCaptureTests(unittest.TestCase):
                 with self.subTest(limit=limit):
                     capture = native_worker.PreviewCapture(np, directory, limit)
                     self.assertTrue(capture.copy(event, 1))
-                    with np.load(directory / "preview.npz", allow_pickle=False) as snapshot:
-                        self.assertEqual(int(snapshot["seq"]), 1)
-                        np.testing.assert_array_equal(snapshot["latent"], latent[:, indices].transpose(1, 0, 2, 3))
-                    event.step = 1
                     self.assertTrue(capture.copy(event, 2))
-                    with np.load(directory / "preview.npz", allow_pickle=False) as snapshot:
-                        self.assertEqual(int(snapshot["seq"]), 2)
-                    event.step = 0
+                    expected = latent[:, indices].transpose(1, 0, 2, 3)
+                    for seq in (1, 2):
+                        snapshot = np.load(directory / f"preview-{seq}.npy", allow_pickle=False)
+                        np.testing.assert_array_equal(snapshot, expected)
 
 
 class SamplingTests(unittest.TestCase):
@@ -124,7 +121,7 @@ class SamplingTests(unittest.TestCase):
 
     def test_pins_keep_unmentioned_pictures_and_native_anchor_numbers(self):
         pictures = [("ref", "全局图像 1", None), ("pin", "全局图像 2", None)]
-        self.assertEqual(sampling.frame_pins("none, 24", pictures, 39, first=True), {"全局图像 2": 24})
+        self.assertEqual(sampling.frame_pins("none, 24", pictures, 39, first=True), {(None, "全局图像 2"): 24})
         for value in ("none, 0", "12, 12", "none, 39", "24"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 sampling.frame_pins(value, pictures, 39, first=True)

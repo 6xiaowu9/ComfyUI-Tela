@@ -1,6 +1,6 @@
 # Tela 节点参数说明
 
-[English](PARAMETERS.md) · [中文版 README](README.zh-CN.md)
+[English](https://github.com/6xiaowu9/ComfyUI-Tela/blob/main/docs/PARAMETERS.md) · [中文版 README](https://github.com/6xiaowu9/ComfyUI-Tela/blob/main/docs/README.zh-CN.md)
 
 ## Tela H3 Sampler
 
@@ -25,14 +25,11 @@
 | Scheduler | 默认 `tela`，也可选择 ComfyUI 的 `simple`、`normal`、`sgm_uniform`、`karras` 或 `exponential`。接入 Custom Sigmas 时使用外部序列。 |
 | Video Shift、Audio Shift、Attention | 双时钟 Shift 默认分别为 12 和 3。Attention 选择 `auto`、`dense` 或 `spark`。 |
 | CFG、Negative Prompt | 高级选项，默认 CFG 为 1，负面提示词为空。CFG 大于 1 时启用负面提示词，且需要单窗。 |
-| VRAM Limit (GB) | 默认 `0`，按扣除 VRAM Reserve 后的可用显存预算运行。正值限制本次采样显存。 |
+| VRAM Budget (GB) | 默认 `0`，使用扣除内置 512 MiB 预留后的可用显存。正值为本次采样的显存上限。API 字段为 `vram_limit_gb`。 |
 | RAM Budget (GB) | 默认 `0`，沿用 Tela 的预算，包括 `TELA_RAM_BUDGET`。正值传给引擎的 `ram-budget`，需 Tela 0.5.9+。用机器本地环境变量 `TELA_SPILL_DIR` 指定权重溢写目录。 |
-| VRAM Reserve (GB)、System RAM Reserve (GB) | 高级选项，默认分别预留 0.5 GB 显存和 2 GB 系统内存，按 1 GB = 1024 MiB 换算。System RAM Reserve 用于节点预检。 |
 | Use Reference Video Audio | 是否使用参考视频自带音轨，默认关闭（`false`）。 |
 
 参考模式按实际输入判断并显示在采样器上。输出依次是 Video Latent、Audio、Images 和 Live Preview。**Inspect Model** 检查 `.comfy_quant`，**Repair copy** 生成 `.tela-fixed.safetensors` 副本，**Repair in place** 会在覆盖前要求确认。
-
-**显存联动**。画布检测到设备总显存后，编辑 VRAM Reserve 会压低超出的 VRAM Limit，编辑 VRAM Limit 会压低超出的 Reserve。API 和外部接线按 Reserve 优先进行服务端校验。实际预算同时受实时空闲显存限制。
 
 ### Sampler 与 Scheduler
 
@@ -125,7 +122,7 @@
 
 将采样器的 **Live Preview** 接到该节点。**Preview Frames** 控制每个采样步最多显示多少帧，范围为 1–120，默认 16。设为 1 时只显示首帧。TAEH3 从解码后的画面均匀取帧，Latent2RGB 从 latent 序列均匀取帧。可用帧数不足时，显示实际帧数。
 
-采样期间最多每秒捕获一次快照，解码忙时会跳过快照。保留最近 8 次捕获，每次最多 4 MiB 的编码画面。
+采样时，每个提供预览 latent 的步骤都会捕获快照。解码忙时，只保留最新一张待解码快照。历史记录保留最近 8 次解码预览，每次最多 4 MiB 的编码画面。
 
 **Preview FPS** 默认 8，**Loop** 默认开启。拖动画面上的进度条可定位到某帧，下方的滑块和耗时图可回看已捕获的采样步，点击 **LIVE** 回到最新一步。修改预览设置后，如果 ComfyUI 复用了采样器缓存，预览节点会对最终 latent 应用新设置。
 

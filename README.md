@@ -1,8 +1,8 @@
 # ComfyUI Tela
 
-[简体中文](docs/README.zh-CN.md)
+[简体中文](https://github.com/6xiaowu9/ComfyUI-Tela/blob/main/docs/README.zh-CN.md)
 
-`Tela H3 Sampler` generates MiniMax H3 video and audio using the official Tela engine. It accepts stable releases in the `^0.5.5` range (`>=0.5.5, <0.6.0`) that pass the H3 ABI 5 and data structure checks. It requires a recent version of ComfyUI with MiniMax H3 and V3 custom node support. The engine runs on Windows x64 or Linux x86_64 with NVIDIA CUDA.
+`Tela H3 Sampler` generates MiniMax H3 video and audio using the official Tela engine. The default engine is **Tela 0.5.16**. Existing installations of stable Tela versions `>=0.5.5, <0.6.0` can also be used if they pass the H3 ABI 5 and data structure checks. The sampler requires a recent version of ComfyUI with MiniMax H3 and V3 custom node support. The engine runs on Windows x64 or Linux x86_64 with NVIDIA CUDA.
 
 ## Installation and wiring
 
@@ -22,7 +22,7 @@ The mode label describes the conditions sent to Tela. A checkpoint can declare `
 
 ## Parameters
 
-Set **Seed** or connect an external seed node. Choose a supported algorithm from the built-in **Sampler** menu. Enter prompts in **Tela Window** and connect its output to the required **Windows** input. For multiple windows, chain the nodes or use multiple **Windows** ports. Connect **Live Preview** to **Tela Live Preview** to watch the current sampling step and review captured steps. [Full parameter reference](docs/PARAMETERS.md)
+Set **Seed** or connect an external seed node. Choose a supported algorithm from the built-in **Sampler** menu. Enter prompts in **Tela Window** and connect its output to the required **Windows** input. For multiple windows, chain the nodes or use multiple **Windows** ports. Connect **Live Preview** to **Tela Live Preview** to watch the current sampling step and review captured steps. [Full parameter reference](https://github.com/6xiaowu9/ComfyUI-Tela/blob/main/docs/PARAMETERS.md)
 
 ## Tests
 

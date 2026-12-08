@@ -1,8 +1,8 @@
 # ComfyUI Tela
 
-[English](../README.md)
+[English](https://github.com/6xiaowu9/ComfyUI-Tela/blob/main/README.md)
 
-`Tela H3 Sampler` 使用官方 Tela 引擎生成 MiniMax H3 视频与音频。接受 `^0.5.5`（`>=0.5.5, <0.6.0`）范围内通过 H3 ABI 5 和数据结构校验的稳定版本。依赖近期支持 MiniMax H3 和 V3 自定义节点的 ComfyUI，运行平台为带 NVIDIA CUDA 的 Windows x64 或 Linux x86_64。
+`Tela H3 Sampler` 使用官方 Tela 引擎生成 MiniMax H3 视频与音频，默认引擎为 **Tela 0.5.16**。已安装的 Tela 稳定版本如果在 `>=0.5.5, <0.6.0` 范围内，并通过 H3 ABI 5 和数据结构校验，也可使用。采样器依赖近期支持 MiniMax H3 和 V3 自定义节点的 ComfyUI，运行平台为带 NVIDIA CUDA 的 Windows x64 或 Linux x86_64。
 
 ## 安装与接线
 
@@ -22,7 +22,7 @@
 
 ## 参数
 
-填写 **Seed** 或接入外部种子，在内置 **Sampler** 下拉框选择采样器。提示词统一在 **Tela Window** 填写，采样器的 **Windows** 必接。多段窗口可以串接，也可以分别接到多个 **Windows** 端口。将采样器的 **Live Preview** 接到 **Tela Live Preview**，可边采样边看画面，也可回看已捕获的采样步。[完整参数说明](PARAMETERS.zh-CN.md)
+填写 **Seed** 或接入外部种子，在内置 **Sampler** 下拉框选择采样器。提示词统一在 **Tela Window** 填写，采样器的 **Windows** 必接。多段窗口可以串接，也可以分别接到多个 **Windows** 端口。将采样器的 **Live Preview** 接到 **Tela Live Preview**，可边采样边看画面，也可回看已捕获的采样步。[完整参数说明](https://github.com/6xiaowu9/ComfyUI-Tela/blob/main/docs/PARAMETERS.zh-CN.md)
 
 ## 测试
 

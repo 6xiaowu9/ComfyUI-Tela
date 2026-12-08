@@ -32,12 +32,12 @@ styles.textContent = `
 .tela-panel .tela-details { max-height: 110px; overflow: auto }
 .tela-panel .tela-error { color: #ff9e87 }
 .tela-preview-box { box-sizing: border-box; width: 100%; height: 100%; display: flex; flex-direction: column; overflow: hidden; border-radius: 6px; background: transparent; color: var(--input-text, #e8e8e8); font: 12px/1.35 sans-serif; }
-.tela-preview-stage { position: relative; flex: 1 1 auto; min-height: 160px; width: 100%; display: grid; place-items: center; background: transparent; overflow: hidden; cursor: pointer; }
+.tela-preview-stage { position: relative; flex: 1 1 0; min-height: 0; width: 100%; display: grid; place-items: center; background: transparent; overflow: hidden; cursor: pointer; }
 .tela-preview-stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; margin: 0; user-select: none; }
 .tela-preview-stage img[hidden] { opacity: 0; display: block; }
 .tela-preview-empty { color: #a4acb6; font-size: 12px; pointer-events: none; padding: 8px; text-align: center; }
 .tela-preview-hud { display: flex; flex: none; justify-content: space-between; align-items: center; gap: 8px; min-height: 24px; padding: 0 6px; font-variant-numeric: tabular-nums; border-bottom: 1px solid rgba(255,255,255,.08); }
-.tela-preview-status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tela-preview-status { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tela-preview-decoder { flex: none; color: #9eb0c2; font-size: 11px; }
 .tela-preview-bar { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; padding: 4px 6px; }
 .tela-preview-bar button { flex: none; background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.14); color: #dde6f0; border-radius: 4px; padding: 2px 7px; font: 11px/1.3 sans-serif; cursor: pointer; }
@@ -49,11 +49,11 @@ styles.textContent = `
 .tela-preview-scrub { position: absolute; left: 8px; right: 8px; bottom: 4px; width: calc(100% - 16px); height: 12px; margin: 0; }
 .tela-preview-live { font-weight: 600; letter-spacing: .3px; }
 .tela-preview-live.is-live { background: rgba(38, 89, 72, .85) !important; border-color: #469b7f !important; color: #e6fff6 !important; }
-.tela-timing { box-sizing: border-box; width: 100%; height: 100%; display: flex; flex-direction: column; gap: 2px; padding: 2px 6px 4px; background: transparent; color: var(--input-text, #e8e8e8); font: 11px/1.3 sans-serif; }
-.tela-timing-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 11px; }
+.tela-timing { box-sizing: border-box; flex: 0 0 88px; width: 100%; display: flex; flex-direction: column; gap: 2px; padding: 2px 6px 4px; color: var(--input-text, #e8e8e8); font: 11px/1.3 sans-serif; }
+.tela-timing-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; white-space: nowrap; font-size: 11px; }
 .tela-timing-head strong { font-size: 11px; font-weight: 600; margin: 0; color: #cfd9e4; }
-.tela-timing-head p { margin: 0; font-size: 11px; color: #9eb3c7; font-variant-numeric: tabular-nums; }
-.tela-timing canvas { width: 100%; height: 64px; display: block; background: transparent; cursor: crosshair; }
+.tela-timing-head p { min-width: 0; overflow: hidden; text-overflow: ellipsis; margin: 0; font-size: 11px; color: #9eb3c7; font-variant-numeric: tabular-nums; }
+.tela-timing canvas { flex: none; width: 100%; height: 64px; display: block; background: transparent; cursor: crosshair; }
 .tela-picker { position: fixed; z-index: 10002; display: flex; flex-direction: column; gap: 3px; max-height: 240px; overflow-y: auto;
   min-width: 240px; max-width: 340px; padding: 5px; background: #232b35; color: #f3f5f7; border: 1px solid #687789; border-radius: 7px; box-shadow: 0 8px 24px rgba(0,0,0,.5); }
 .tela-picker button { flex: none; display: flex; align-items: center; gap: 8px; text-align: left; color: inherit;
@@ -218,6 +218,34 @@ function showMode(panel, mode, capability) {
 }
 
 const gb = mib => (mib / 1024).toFixed(2);
+
+function samplerWidgetValues(data, widgets) {
+    let saved = data.widgets_values_named;
+    const values = data.widgets_values;
+    if (!saved && Array.isArray(values)) {
+        const leading = ["checkpoint", "text_encoder", "video_vae", "audio_vae", "width", "height",
+            "seed", "control_after_generate", "steps"];
+        const common = ["window_count", "reference_selection", "ref_image_size", "scheduler",
+            "video_shift", "attention", "vram_limit_gb"];
+        const selectionModes = ["mentioned", "connected"];
+        // Older positional saves can be identified by the slot for Reference Selection.
+        let fields;
+        if (selectionModes.includes(values[11])) {
+            fields = [...leading, "native_sampler", ...common, "use_guide_audio", "ram_budget_gb",
+                "audio_mode", "cfg", "negative_prompt", "audio_shift", "keyframe_until"];
+        } else if (selectionModes.includes(values[10])) {
+            fields = [...leading, ...common, "vram_reserve_gb", "ram_reserve_gb", "use_guide_audio"];
+            if (values.length >= 26) {
+                fields.push("ram_budget_gb", "audio_mode", "cfg", "negative_prompt", "audio_shift",
+                    "keyframe_pins", "keyframe_until", "native_sampler");
+            }
+        }
+        if (fields) saved = Object.fromEntries(fields.slice(0, values.length).map((name, index) => [name, values[index]]));
+    }
+    if (!saved || !widgets?.length) return values;
+    return widgets.filter(widget => widget.serialize !== false && widget.options?.serialize !== false).map(widget =>
+        Object.hasOwn(saved, widget.name) ? saved[widget.name] : widget.value);
+}
 
 function bindMemoryWidgets(node, panel) {
     const limit = node.widgets?.find(widget => widget.name === "vram_limit_gb");
@@ -460,7 +488,7 @@ function attachPreview(node) {
     liveBtn.className = "tela-preview-live is-live";
     liveBtn.title = "Follow latest sampling step";
 
-    const timing = document.createElement("section");
+    const timing = make("section", previewBox);
     timing.className = "tela-timing";
     const timingHead = make("div", timing);
     timingHead.className = "tela-timing-head";
@@ -600,30 +628,23 @@ function attachPreview(node) {
     const previewWidget = node.addDOMWidget("tela_live_preview", "div", previewBox, {
         serialize: false,
         hideOnZoom: true,
-        getMinHeight: () => 180,
+        getMinHeight: () => 240,
     });
 
-    node.addDOMWidget("tela_step_timing", "section", timing, {
-        serialize: false,
-        hideOnZoom: true,
-        getMinHeight: () => 88,
-        getMaxHeight: () => 88,
-        getHeight: () => 88,
-    });
-
-    const updatePreviewHeight = size => {
+    const updatePreviewSize = size => {
         const nodeWidth = size?.[0] ?? node.size?.[0] ?? 380;
         const nodeHeight = size?.[1] ?? node.size?.[1] ?? 560;
+        const contentWidth = Math.max(240, Math.floor(nodeWidth - 28));
         let otherHeight = 0;
         for (const w of node.widgets ?? []) {
             if (w === previewWidget || w.hidden) continue;
             const h = w.computeSize ? w.computeSize(nodeWidth)[1] : 24;
             if (h > 0) otherHeight += h + 4;
         }
-        const titleAndPad = 68;
-        const previewHeight = Math.max(180, Math.floor(nodeHeight - otherHeight - titleAndPad));
+        const previewHeight = Math.max(240, Math.floor(nodeHeight - otherHeight - 68));
+        previewBox.style.width = `${contentWidth}px`;
         previewBox.style.height = `${previewHeight}px`;
-        const cw = Math.max(64, Math.floor(chart.clientWidth || nodeWidth - 36));
+        const cw = Math.max(64, Math.floor(chart.clientWidth || contentWidth - 16));
         if (chart.width !== cw) {
             chart.width = cw;
             showTiming(viewer);
@@ -632,21 +653,16 @@ function attachPreview(node) {
 
     const previousResize = node.onResize;
     node.onResize = function (size) {
-        updatePreviewHeight(size);
+        updatePreviewSize(size);
         return previousResize?.apply(this, arguments);
     };
 
     const syncLayout = () => {
-        const cw = Math.max(64, Math.floor(chart.clientWidth || (node.size?.[0] ?? 380) - 36));
-        if (chart.width !== cw) {
-            chart.width = cw;
-            showTiming(viewer);
-        }
+        updatePreviewSize(node.size);
     };
     const observer = typeof ResizeObserver === "function" ? new ResizeObserver(syncLayout) : null;
     observer?.observe(chart);
     observer?.observe(previewBox);
-    observer?.observe(timing);
     const previousRemoved = node.onRemoved;
     node.onRemoved = function () {
         clearTimeout(viewer.playback);
@@ -656,7 +672,7 @@ function attachPreview(node) {
     };
     const initialSize = [Math.max(node.size?.[0] ?? 0, 380), Math.max(node.size?.[1] ?? 0, 560)];
     node.setSize?.(initialSize);
-    updatePreviewHeight(initialSize);
+    updatePreviewSize(initialSize);
     requestAnimationFrame(syncLayout);
 }
 
@@ -674,6 +690,7 @@ function showTiming(viewer, event) {
     } else {
         viewer.average.textContent = "Avg: —";
     }
+    viewer.average.title = viewer.average.textContent;
     const ctx = chart.getContext("2d");
     if (!ctx) return;
     const { width, height } = chart;
@@ -1933,6 +1950,12 @@ app.registerExtension({
             return;
         }
         if (info.name !== nodeId) return;
+        const configure = type.prototype.configure;
+        type.prototype.configure = function (data) {
+            const values = samplerWidgetValues(data, this.widgets);
+            if (values !== data.widgets_values) data = { ...data, widgets_values: values };
+            return configure.call(this, data);
+        };
         const previous = type.prototype.onExecuted;
         type.prototype.onExecuted = function (message) {
             const result = previous?.apply(this, arguments);

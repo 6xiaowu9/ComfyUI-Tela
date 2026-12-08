@@ -1,6 +1,6 @@
 # Tela node parameters
 
-[简体中文](PARAMETERS.zh-CN.md) · [README](../README.md)
+[简体中文](https://github.com/6xiaowu9/ComfyUI-Tela/blob/main/docs/PARAMETERS.zh-CN.md) · [README](https://github.com/6xiaowu9/ComfyUI-Tela/blob/main/README.md)
 
 ## Tela H3 Sampler
 
@@ -25,14 +25,11 @@
 | Scheduler | Defaults to `tela`. ComfyUI schedules include `simple`, `normal`, `sgm_uniform`, `karras`, and `exponential`. Custom Sigmas take precedence. |
 | Video Shift, Audio Shift, Attention | The two clock shifts default to 12 and 3. Select `auto`, `dense`, or `spark` for Attention. |
 | CFG, Negative Prompt | Advanced. CFG defaults to 1 and the negative prompt is empty. CFG above 1 enables the negative prompt and requires a single window. |
-| VRAM Limit (GB) | Defaults to `0` for available VRAM after the reserve. A positive value caps the render's VRAM budget. |
+| VRAM Budget (GB) | Defaults to `0` to use available VRAM after the built-in 512 MiB reserve. A positive value caps the budget for this render. The API key is `vram_limit_gb`. |
 | RAM Budget (GB) | Defaults to `0` for Tela's default, including `TELA_RAM_BUDGET`. Positive values set native `ram-budget` on Tela 0.5.9+. Set `TELA_SPILL_DIR` locally to choose the spill directory. |
-| VRAM Reserve (GB), System RAM Reserve (GB) | Advanced. Defaults are 0.5 and 2 GB, with 1024 MiB per GB. The node uses System RAM Reserve for preflight. |
 | Use Reference Video Audio | Include the reference video's soundtrack. Off (`false`) by default. |
 
 The reference mode is inferred from the inputs, then displayed on the sampler. The sampler outputs Video Latent, Audio, Images, and Live Preview, in that order. **Inspect Model** checks `.comfy_quant`. **Repair copy** writes a `.tela-fixed.safetensors` file. **Repair in place** asks for confirmation before overwriting.
-
-**VRAM controls**. Once the device capacity is known, changing VRAM Reserve reduces any excess VRAM Limit, and changing VRAM Limit reduces any excess reserve. For API values and linked fields, the server gives the reserve priority. The actual render budget also depends on currently free VRAM.
 
 ### Sampler and Scheduler
 
@@ -125,7 +122,7 @@ Stacks multiple LoRAs and connects to the sampler's **LoRAs** input (or chains v
 
 Connect the sampler's **Live Preview** output to this node. **Preview Frames** sets the maximum frames per captured step (1–120, default 16). Set it to 1 for a still of the first frame. TAEH3 takes evenly spaced frames from the decoded clip, and Latent2RGB takes them from the latent sequence. Either mode uses fewer frames when the source is shorter than the limit.
 
-Sampling captures at most one preview snapshot per second and skips snapshots when the decoder is busy. History retains the latest eight captures, with up to 4 MiB of encoded frames each.
+Sampling captures a snapshot at each step when preview latents are available. While the decoder is busy, only the latest pending snapshot is kept for decoding. History retains the latest eight decoded previews, with up to 4 MiB of encoded frames each.
 
 **Preview FPS** defaults to 8 and **Loop** defaults to on. Drag the slider on the picture to seek to a frame. Use the step slider or click the timing chart to review a captured step, and click **LIVE** to follow the latest one. If you change the preview settings while ComfyUI reuses the sampler's cached result, the preview node applies them to the final latent.
 

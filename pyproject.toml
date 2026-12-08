@@ -1,6 +1,15 @@
 [project]
 name = "comfyui-tela"
 version = "0.1.0"
-description = "A single ComfyUI MiniMax H3 sampler backed by the official Tela engine."
+description = "ComfyUI MiniMax H3 video & audio nodes backed by the official Tela engine."
 readme = "README.md"
 requires-python = ">=3.11"
+
+[project.urls]
+Repository = "https://github.com/6xiaowu9/ComfyUI-Tela"
+Documentation = "https://github.com/6xiaowu9/ComfyUI-Tela/blob/main/README.md"
+
+[tool.comfy]
+PublisherId = "xiaowu959"
+DisplayName = "ComfyUI Tela (MiniMax H3)"
+Icon = "https://raw.githubusercontent.com/6xiaowu9/ComfyUI-Tela/main/assets/icon.png"

@@ -10,7 +10,6 @@ import math
 import os
 from pathlib import Path
 import sys
-import time
 
 
 RGB = c.POINTER(c.c_uint8)
@@ -175,7 +174,6 @@ class PreviewCapture:
         self.directory = directory
         self.frames = frames
         self.driver = None
-        self.next_capture = 0
 
     def copy(self, event, seq):
         if not self.frames or not event.denoised:
@@ -191,10 +189,9 @@ class PreviewCapture:
         else:
             view = self.np.ctypeslib.as_array(event.denoised, shape=(24 * t * h * w,)).reshape(24, t, h, w)
             data[:] = view if indices is None else view[:, indices]
-        target = self.directory / "preview.npz"
-        with (self.directory / "preview.part").open("wb") as output:
-            self.np.savez(output, seq=seq, latent=data.transpose(1, 0, 2, 3))
-        os.replace(self.directory / "preview.part", target)
+        # The step event is written only after this step's snapshot is complete.
+        with (self.directory / f"preview-{seq}.npy").open("wb") as output:
+            self.np.save(output, data.transpose(1, 0, 2, 3), allow_pickle=False)
         return True
 
     def _device_copy(self, event, data, indices):
@@ -270,13 +267,8 @@ def render(directory, job, library):
                     step = {"phase": "step", "index": ev.step, "total": ev.steps,
                             "completed": len(times), "ms": ms}
                     try:
-                        now = time.monotonic()
-                        if (capture.frames and now >= capture.next_capture
-                                and not (directory / "preview.npz").exists()
-                                and not (directory / "preview.disabled").exists()):
+                        if capture.frames and not (directory / "preview.disabled").exists():
                             step["preview"] = capture.copy(ev, len(times))
-                            if step["preview"]:
-                                capture.next_capture = now + 1.0
                     except (OSError, RuntimeError, ValueError) as error:
                         capture.frames = 0
                         emit({"phase": "preview_error", "message": str(error)})

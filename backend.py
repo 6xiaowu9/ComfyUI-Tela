@@ -231,10 +231,12 @@ class PreviewEncoder:
             if self.taeh3_vae is not None:
                 if self.preview_frames == 1:
                     latent_seq = latent_seq[:1]
-                elif len(latent_seq) > self.preview_frames:
-                    # Evenly subsample latent frames across the full clip so CPU TAEH3 stays fast.
-                    latent_idx = np.linspace(0, len(latent_seq) - 1, self.preview_frames).round().astype(int)
-                    latent_seq = latent_seq[latent_idx]
+                else:
+                    # Each H3 latent frame decodes to ~3.4 video frames; keep just enough latent frames to span the clip.
+                    max_latent = max(2, (self.preview_frames + 2) // 3)
+                    if len(latent_seq) > max_latent:
+                        latent_idx = np.linspace(0, len(latent_seq) - 1, max_latent).round().astype(int)
+                        latent_seq = latent_seq[latent_idx]
                 batch = latent_seq.unsqueeze(0).transpose(1, 2).to(self.device)  # (1, C, T, H, W)
                 source = self.taeh3_vae.decode(batch)[0].cpu()  # (T_out, H_out, W_out, 3)
             else:
@@ -315,8 +317,8 @@ def run_worker(directory, runtime, job, plan, report, preview_method="auto",
         preview_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tela-preview")
     preview_future = None
     preview_meta = None
+    pending_preview = None
     preview_enabled = preview_pool is not None
-    preview_file = directory / "preview.npz"
     done = None
     bar = utils.ProgressBar(1)
     try:
@@ -337,6 +339,7 @@ def run_worker(directory, runtime, job, plan, report, preview_method="auto",
                         except Exception as error:
                             report({"phase": "preview_error", "message": str(error)})
                             preview_enabled = False
+                            pending_preview = None
                             (directory / "preview.disabled").touch()
                         preview_future = None
                     for event in _events(events):
@@ -354,23 +357,25 @@ def run_worker(directory, runtime, job, plan, report, preview_method="auto",
                             continue
                         report(event)
                         if captured:
-                            if not preview_enabled or preview_future is not None:
+                            preview_file = directory / f"preview-{event['completed']}.npy"
+                            if not preview_enabled:
                                 preview_file.unlink(missing_ok=True)
                                 continue
                             try:
-                                with np.load(preview_file, allow_pickle=False) as data:
-                                    if int(data["seq"]) != event["completed"]:
-                                        raise ValueError("The preview snapshot did not match the sampling step.")
-                                    samples = data["latent"]
-                            except (OSError, ValueError, KeyError) as error:
+                                samples = np.load(preview_file, allow_pickle=False)
+                            except (OSError, ValueError, EOFError) as error:
                                 report({"phase": "preview_error", "message": str(error)})
                             else:
-                                preview_meta = {key: event[key] for key in
-                                                ("step", "steps", "completed", "window", "windows", "joint") if key in event}
-                                preview_future = preview_pool.submit(previewer.encode, samples)
+                                meta = {key: event[key] for key in
+                                        ("step", "steps", "completed", "window", "windows", "joint") if key in event}
+                                pending_preview = (meta, samples)
                             finally:
                                 preview_file.unlink(missing_ok=True)
-                    if exited and (preview_future is None or process.returncode):
+                    if pending_preview and preview_enabled and preview_future is None:
+                        preview_meta, pending_samples = pending_preview
+                        pending_preview = None
+                        preview_future = preview_pool.submit(previewer.encode, pending_samples)
+                    if exited and (preview_future is None and pending_preview is None or process.returncode):
                         break
                     time.sleep(0.075)
             finally:
