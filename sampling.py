@@ -1,0 +1,506 @@
+"""Input routing and the preflight plan shared by canvas and API requests."""
+
+from dataclasses import asdict, dataclass
+import json
+import math
+import re
+
+
+MIB = 1024 * 1024
+FPS = 24
+GUIDE_MEGAPIXELS = 0.23  # Official H3 Ref2VA guide default
+REFERENCE_TAG = re.compile(r"<(Picture|Video|Audio) ([0-9]+)>")
+REFERENCE_ALIAS = re.compile(r"@\{([^{}\n]+)\}|\{\{([^{}\n]+)\}\}")
+MAX_WINDOW_FRAMES = 3600
+MAX_INPUT_FRAMES = MAX_WINDOW_FRAMES + (5 - MAX_WINDOW_FRAMES) % 17
+MIN_WINDOW_FRAMES = 39
+HISTORY_SAMPLERS = ("res_multistep", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde", "er_sde")
+SAMPLERS = ("euler", "lcm", "piflow", "euler_ancestral") + HISTORY_SAMPLERS
+
+
+def ordered(inputs):
+    return [value for name, value in sorted(
+        (inputs or {}).items(), key=lambda item: int(item[0].rsplit("_", 1)[-1])
+    ) if value is not None]
+
+
+def parse_loras(raw):
+    if not raw:
+        return []
+    data = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(data, list):
+        raise ValueError("LoRA configuration must be a JSON list.")
+    entries = []
+    for item in data:
+        if not isinstance(item, dict):
+            raise ValueError("Each LoRA entry must be an object.")
+        name = item.get("lora")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        strength = float(item.get("strength", 1.0))
+        if not math.isfinite(strength):
+            raise ValueError(f"Invalid LoRA strength for {name}.")
+        mode = item.get("mode", "branch")
+        if mode not in ("branch", "merge"):
+            raise ValueError(f"Invalid LoRA mode {mode!r} for {name}. Choose branch or merge.")
+        entries.append({"on": bool(item.get("on", True)), "lora": name.strip(), "strength": strength, "mode": mode})
+    return entries
+
+
+def gb_to_mib(value):
+    if not math.isfinite(value) or not 0 <= value <= 1024:
+        raise ValueError("Memory settings must be between 0 and 1024 GB.")
+    return math.ceil(value * 1024)
+
+
+def clamp_vram(total, limit, reserve):
+    reserve = min(total, reserve)
+    return min(limit, max(0, total - reserve)), reserve
+
+
+def sampler_name(value):
+    if isinstance(value, str):
+        name = value.strip().lower()
+    else:
+        function = getattr(value, "sampler_function", None)
+        name = getattr(function, "__name__", "").removeprefix("sample_")
+    if name not in SAMPLERS:
+        raise ValueError(f"Choose a supported Tela sampler: {', '.join(SAMPLERS)}.")
+    return name
+
+
+def frame_pins(value, pictures, frames, *, first=False, last=False, offset=0, window_frames=None, used=None):
+    if not value or not value.strip():
+        return {}
+    entries = [part.strip().lower() for part in value.split(",")]
+    if len(entries) != len(pictures):
+        raise ValueError("Keyframe Pins needs one entry per connected reference image in this window. Use none for an unpinned image.")
+    if used is None:
+        used = ({0} if first else set()) | ({frames - 1} if last else set())
+    limit = window_frames if window_frames is not None else frames
+    pins = {}
+    for entry, (_, name, scope) in zip(entries, pictures):
+        if entry == "none":
+            continue
+        if not re.fullmatch(r"[0-9]+", entry) or len(entry) > len(str(frames)):
+            raise ValueError("Keyframe Pins entries must be zero-based frame numbers or none.")
+        local_frame = int(entry)
+        if local_frame >= limit or offset + local_frame >= frames:
+            raise ValueError(f"Keyframe pin {local_frame} is outside the window. Choose a frame from 0 to {limit - 1}.")
+        global_frame = offset + local_frame
+        if global_frame in used:
+            raise ValueError(f"Keyframe pin {local_frame} (global frame {global_frame}) duplicates another pin or a connected First/Last Frame.")
+        used.add(global_frame)
+        pins[(scope, name)] = global_frame
+    return pins
+
+
+def window_settings(windows):
+    prompts, lengths, overlaps, blends, counts = [], set(), set(), set(), set()
+    for entry in windows or ():
+        prompt, frames, overlap, blend, count_mode = entry[:5]
+        if frames and not 5 <= frames <= MAX_INPUT_FRAMES:
+            raise ValueError("Window Length must be zero (automatic) or at least 5 frames.")
+        if not 0 <= overlap <= MAX_WINDOW_FRAMES:
+            raise ValueError("Window Overlap must be nonnegative.")
+        prompts.append(prompt)
+        if frames:
+            lengths.add(frames)
+        if overlap:
+            overlaps.add(overlap)
+        if blend != "inherit":
+            blends.add(blend)
+        if count_mode not in ("inherit", "auto", "match_inputs"):
+            raise ValueError("Invalid Window Count setting.")
+        if count_mode != "inherit":
+            counts.add(count_mode)
+    if any(len(values) > 1 for values in (lengths, overlaps, blends, counts)):
+        raise ValueError("Tela uses one window length, overlap, blend and count rule per render. Use matching values or inherit on other Tela Window nodes.")
+    exact_count = len(prompts) if "match_inputs" in counts else None
+    return prompts, next(iter(lengths), 0), next(iter(overlaps), 22), next(iter(blends), "auto"), exact_count
+
+
+def reference_mode(first=False, last=False, pictures=False, videos=False, audios=False, capability=None):
+    keyframes = bool(first or last)
+    references = bool(pictures or videos or audios)
+    if keyframes and capability == "Ref2VA":
+        sockets = ", ".join(name for name, connected in (("first_frame", first), ("last_frame", last)) if connected)
+        raise ValueError(f"Checkpoint metadata declares Ref2VA. {sockets} require a FL2VA or Hybrid checkpoint; use reference_images for ordinary pictures.")
+    if references and capability == "FL2VA":
+        sockets = ", ".join(name for name, connected in (
+            ("reference_images", pictures), ("reference_videos", videos), ("reference_audios", audios)
+        ) if connected)
+        raise ValueError(f"Checkpoint metadata declares FL2VA. {sockets} require a Ref2VA or Hybrid checkpoint; use first_frame or last_frame for frame anchors.")
+    if (keyframes or references) and capability == "T2VA":
+        raise ValueError("Checkpoint metadata declares T2VA. Disconnect the reference inputs or select a checkpoint that supports them.")
+    if keyframes and references:
+        return "Hybrid"
+    if keyframes:
+        return "FL2VA"
+    return "Ref2VA" if references else "T2VA"
+
+
+def _split_prompt(value):
+    if not isinstance(value, str) or "\x00" in value:
+        raise ValueError("Each prompt must be a string without NUL bytes.")
+    return [piece.strip() for piece in re.split(r"\s*\|\|\s*", value) if piece.strip()]
+
+
+def prompt_parts(prompts, *, strict=False):
+    if strict:
+        previous = None
+        parts = []
+        for index, value in enumerate(prompts, 1):
+            segment = _split_prompt(value)
+            if len(segment) > 1:
+                raise ValueError(f"Tela Window {index} must contain at most one prompt in match_inputs mode.")
+            if segment:
+                previous = segment[0]
+            if previous is None:
+                raise ValueError(f"Enter a prompt for Tela Window {index}. A blank prompt needs an earlier window prompt.")
+            parts.append(previous)
+    else:
+        parts = [piece for value in prompts for piece in _split_prompt(value)]
+    if not parts:
+        raise ValueError("Enter a prompt on a connected Tela Window.")
+    return parts
+
+
+def render_prompt(parts):
+    # Tela also treats ' | ' as a delimiter for single-line text. Keep a
+    # single H3 prompt with literal pipes together when windows are enabled.
+    return parts[0] + "\n" if len(parts) == 1 and " | " in parts[0] else " || ".join(parts)
+
+
+def connected_references(inputs, prefix, *, expand=None):
+    refs = []
+    for key, value in sorted((inputs or {}).items(), key=lambda item: int(item[0].rsplit("_", 1)[-1])):
+        if value is None:
+            continue
+        index = int(key.rsplit("_", 1)[-1]) + 1
+        for item, part in enumerate(expand(value) if expand else (value,), 1):
+            label = f"{prefix} {index}" + (f".{item}" if item > 1 else "")
+            refs.append((part, label, None))
+    return refs
+
+
+def reference_manifest(pictures, videos):
+    return [
+        {"tag": f"<{kind} {i}>", "name": name, "window": window}
+        for kind, values in (("Picture", pictures), ("Video", videos))
+        for i, (_, name, window) in enumerate(values, 1)
+    ]
+
+
+def visible_references(manifest, window):
+    return [ref for ref in manifest if ref["window"] in (None, window)]
+
+
+def resolve_reference_prompts(parts, manifest):
+    tags = {reference["tag"]: reference for reference in manifest}
+    resolved = []
+    for index, prompt in enumerate(parts):
+        visible = visible_references(manifest, index)
+        aliases = {}
+        for ref in visible:
+            name = ref["name"]
+            if name:
+                if name in aliases:
+                    raise ValueError(f"Window {index + 1}: reference name {name!r} is ambiguous.")
+                aliases[name] = ref["tag"]
+
+        def substitute(match):
+            name = (match[1] or match[2]).strip()
+            if name not in aliases:
+                raise ValueError(f"Window {index + 1}: reference name {name!r} is unavailable.")
+            return aliases[name]
+
+        result = REFERENCE_ALIAS.sub(substitute, prompt)
+        for match in REFERENCE_TAG.finditer(result):
+            tag = match[0]
+            if tag not in tags:
+                raise ValueError(f"Window {index + 1}: {tag} has no connected reference.")
+            owner = tags[tag]["window"]
+            if owner is not None and owner != index:
+                raise ValueError(f"Window {index + 1}: {tag} is only available in window {owner + 1}.")
+        resolved.append(result)
+    return resolved
+
+
+def audio_manifest(guides, videos, audios):
+    tracks = []
+    for index, ((_, _, _, sound), scope) in enumerate(guides):
+        if sound is not None:
+            name = videos[index][1]
+            tracks.append((f"{name}.audio" if name else None, scope, index, None))
+    tracks.extend((name, scope, None, index) for index, (_, name, scope) in enumerate(audios))
+    return [{"tag": f"<Audio {i}>", "name": name, "window": scope, "video": video, "standalone": standalone}
+            for i, (name, scope, video, standalone) in enumerate(tracks, 1)]
+
+
+def select_references(parts, manifest, pictures, guides, audios, *, forced_audio=False, native_anchors=False):
+    """Keep prompt references and their dependencies, then reindex the native request."""
+    used = {match[0] for part in parts for match in REFERENCE_TAG.finditer(part)}
+    used.update(item["tag"] for item in manifest if item.get("required"))
+    tracks = [item for item in manifest if item["tag"].startswith("<Audio ") and item["tag"] in used]
+    if forced_audio and not tracks:
+        candidates = [item for item in manifest if item["tag"].startswith("<Audio ")]
+        if len(candidates) == 1:
+            tracks = candidates
+            used.add(tracks[0]["tag"])
+    guide_audio = {item["video"] for item in tracks if item["video"] is not None}
+    standalone = {item["standalone"] for item in tracks if item["standalone"] is not None}
+    retained_pictures = [pic for index, pic in enumerate(pictures, 1) if f"<Picture {index}>" in used]
+    retained_guides, retained_video_tags = [], set()
+    for index, (guide, scope) in enumerate(guides):
+        tag = f"<Video {index + 1}>"
+        if tag in used or index in guide_audio:
+            retained_guides.append((guide if index in guide_audio else (*guide[:3], None), scope))
+            retained_video_tags.add(tag)
+    retained_audios = [audio for index, audio in enumerate(audios) if index in standalone]
+    if len(retained_guides) == len(retained_audios) == 1 and not forced_audio:
+        raise ValueError("The selected references leave one video and one independent audio. Tela would attach that audio to the video. Select both as a guide soundtrack in Connected mode, or include another needed reference video or audio.")
+    kept = used | retained_video_tags
+    anchors = {item["tag"] for item in manifest if item.get("anchor")}
+    if not native_anchors and not (retained_pictures or retained_guides or retained_audios) and kept & anchors:
+        raise ValueError("A first/last frame is a frame anchor when no ordinary reference is selected. Remove its Picture tag or mention an ordinary reference as well.")
+    if native_anchors or retained_pictures or retained_guides or retained_audios:
+        kept |= anchors
+    counters = {"Picture": 0, "Video": 0, "Audio": 0}
+    mapping = {}
+    for item in manifest:
+        tag = item["tag"]
+        if tag in kept:
+            kind = REFERENCE_TAG.fullmatch(tag)[1]
+            counters[kind] += 1
+            mapping[tag] = f"<{kind} {counters[kind]}>"
+    return (retained_pictures, retained_guides, retained_audios,
+            [REFERENCE_TAG.sub(lambda match: mapping[match[0]], part) for part in parts], mapping)
+
+
+def reference_limit_notes(pictures, guides, audios, duration, anchors):
+    """MiniMax's published Ref2VA limits, separate from Tela's ABI caps."""
+    scopes = {scope for _, _, scope in pictures if scope is not None}
+    scopes.update(scope for _, scope in guides if scope is not None)
+    # Include an unscoped window's load when there are local references.
+    notes = []
+    audio_durations = [min(duration, wave.shape[-1] / rate) for wave, rate in audios]
+    for scope in [None, *sorted(scopes)]:
+        images = anchors + sum(window in (None, scope) for _, _, window in pictures)
+        videos = [count / FPS for (_, count, _, _), window in guides if window in (None, scope)]
+        issues = []
+        if images > 9 or len(videos) > 3 or len(audio_durations) > 3 or images + len(videos) + len(audio_durations) > 12:
+            issues.append(f"{images} images, {len(videos)} videos and {len(audio_durations)} independent audio clips")
+        for label, lengths in (("video", videos), ("independent audio", audio_durations)):
+            if any(not 2 <= seconds <= 15 for seconds in lengths) or sum(lengths) > 15:
+                issues.append(f"{label} durations outside 2–15 s per clip or 15 s total")
+        if issues:
+            label = f"window {scope + 1}" if scope is not None else "global references"
+            notes.append(f"{label}: " + ", ".join(issues))
+    return notes
+
+
+def schedule(steps, sigmas):
+    if sigmas is None:
+        if not 1 <= steps <= 100:
+            raise ValueError("Steps must be between 1 and 100.")
+        return f"steps={steps}"
+    values = sigmas.detach().to(device="cpu").tolist()
+    if (not isinstance(values, list) or not 2 <= len(values) <= 101
+            or any(not isinstance(v, (int, float)) or not math.isfinite(v) or not 0 <= v <= 1 for v in values)
+            or values[-1] != 0 or any(a <= b for a, b in zip(values, values[1:]))):
+        raise ValueError("SIGMAS must be a strictly descending 1-D sequence in [0, 1], ending at zero.")
+    return "knots=" + ",".join(format(value, ".9g") for value in values)
+
+
+def latent_length(frames):
+    return (frames - 5) // 17 * 5 + 2
+
+
+def frame_length(tokens):
+    return (tokens - 2) // 5 * 17 + 5
+
+
+def layout(frames, window_frames, overlap):
+    """Translate H3's fixed-stride window grid (Tela 0.5.5–0.5.6)."""
+    window_tokens = max(2, (window_frames - 5 + 8) // 17) * 5 + 2
+    length = min(frames, frame_length(window_tokens))
+    if length == frames:
+        return ((0, frames),)
+    wanted = min(window_tokens - 5, max(5, round(overlap * 5 / 17)))
+    stride_tokens = min(window_tokens - 5, max(5, (window_tokens - wanted + 2) // 5 * 5))
+    stride = stride_tokens // 5 * 17
+    tail = frames - length
+    return tuple((start, start + length) for start in (*range(0, tail, stride), tail))
+
+
+def total_frames_for_windows(count, window_frames, overlap):
+    """Compute total clip frames on the H3 17n+5 grid from connected window entries."""
+    if count < 1:
+        raise ValueError("Connect at least one Tela Window.")
+    if not 5 <= window_frames <= MAX_INPUT_FRAMES or (window_frames - 5) % 17 != 0:
+        raise ValueError("Window Length must be on the H3 17n+5 frame grid (e.g. 5, 22, 39, 56, 73, 90, 107).")
+    if count == 1:
+        return window_frames
+    if window_frames < MIN_WINDOW_FRAMES or overlap >= window_frames:
+        raise ValueError(f"Multi-window Length must be at least {MIN_WINDOW_FRAMES} and greater than Window Overlap.")
+    window_tokens = max(2, (window_frames - 5 + 8) // 17) * 5 + 2
+    wanted = min(window_tokens - 5, max(5, round(overlap * 5 / 17)))
+    stride_tokens = min(window_tokens - 5, max(5, (window_tokens - wanted + 2) // 5 * 5))
+    stride = stride_tokens // 5 * 17
+    total = window_frames + (count - 1) * stride
+    if total > MAX_INPUT_FRAMES:
+        raise ValueError(f"Total frames ({total}) across {count} windows exceeds the maximum ({MAX_INPUT_FRAMES}).")
+    return total
+
+
+@dataclass(frozen=True)
+class Workload:
+    width: int
+    height: int
+    frames: int
+    pictures: int = 0
+    guides: tuple = ()  # (width, height, frames at 24 fps)
+    audio_seconds: tuple = ()
+    media_bytes: int = 0
+    model_buffer_bytes: int = 0
+    with_audio: bool = True
+    picture_megapixels: float = 0.0
+    reference_loads: tuple = ()  # (picture megapixels, guide dimensions, audio durations) per window
+
+    def reference_tokens(self, length, patches, pictures, guides, audio):
+        ref_video = 0
+        for width, height, frames in guides:
+            # We ask Tela to cap the guide area at 0.23 megapixels. Include
+            # rounding overhead on both axes and the full reference duration
+            # up to the current window length.
+            scale = math.sqrt(GUIDE_MEGAPIXELS * MIB / (width * height))
+            cells = max(1, math.ceil(width * scale / 32)) * max(1, math.ceil(height * scale / 32))
+            ref_video += cells * latent_length(min(length, frames))
+        ref_audio = sum(round(min(seconds, length / FPS) * 40) for seconds in audio)
+        audio_tokens = 2 * (round(length * 40 / FPS) + ref_audio) if self.with_audio else 0
+        picture_tokens = sum(max(1, math.ceil(size * MIB / (32 * 32))) if size else patches
+                             for size in pictures) or patches
+        return picture_tokens + ref_video + audio_tokens
+
+    def estimate(self, length, windowed):
+        patches = self.width // 32 * (self.height // 32)
+        loads = self.reference_loads or (((self.picture_megapixels,) * self.pictures, self.guides, self.audio_seconds),)
+        references = max(self.reference_tokens(length, patches, *load) for load in loads)
+        tokens = patches * latent_length(length) + references + 256
+        # The native estimator reserves 400 MiB + 2560 MiB and 78 KiB/row.
+        # The cap also includes the 450 MiB the engine reserves for context.
+        gpu = (400 + 2560 + 450) * MIB + tokens * 78 * 1024
+        # Raw native RGB and CPU Comfy IMAGE plus transfer staging. This is
+        # an estimate, as the engine maps checkpoint weights on demand.
+        fixed = self.media_bytes + self.width * self.height * self.frames * 18 + self.model_buffer_bytes
+        window_latent = self.width // 16 * (self.height // 16) * latent_length(length) * 24 * 4
+        full_latent = self.width // 16 * (self.height // 16) * latent_length(self.frames) * 24 * 4
+        host = fixed + full_latent * (4 if windowed else 2) + window_latent * (12 if windowed else 4)
+        return gpu, host
+
+
+@dataclass(frozen=True)
+class WindowPlan:
+    input_frames: int
+    window_frames: int
+    overlap: int
+    blend: str
+    windows: tuple
+    gpu_mib: int
+    ram_mib: int
+    vram_cap_mib: int
+    available_vram_mib: int
+    available_ram_mib: int
+    host_cap_mib: int
+
+    def display(self, prompts):
+        result = asdict(self)
+        result["windows"] = [
+            {"start": start, "end": end, "overlap": max(0, self.windows[i - 1][1] - start) if i else 0,
+             "prompt": min(i + 1, prompts)}
+            for i, (start, end) in enumerate(self.windows)
+        ]
+        return result
+
+
+def plan_windows(work, prompt_count, resources, *, policy="auto", manual_frames=90, overlap=22,
+                 blend="auto", vram_limit=0, vram_reserve=512, ram_reserve=2048, exact_count=None):
+    if not (5 <= work.frames <= MAX_INPUT_FRAMES and (work.frames - 5) % 17 == 0
+            and work.width > 0 and work.height > 0 and work.width % 32 == work.height % 32 == 0):
+        raise ValueError("Use H3 geometry with width and height divisible by 32 and length on the 17n+5 frame grid.")
+    if not 1 <= overlap <= MAX_WINDOW_FRAMES:
+        raise ValueError("Window overlap must be positive.")
+    if policy not in ("auto", "manual", "single") or blend not in ("auto", "pin", "average", "warmup"):
+        raise ValueError("Invalid window policy or overlap blend.")
+    if min(vram_reserve, ram_reserve, vram_limit) < 0:
+        raise ValueError("Resource limits and reserves must be nonnegative.")
+    if exact_count is not None and exact_count < prompt_count:
+        raise ValueError(f"Strict window count is {exact_count}, but there are {prompt_count} prompts.")
+    visible_gpu, visible_ram = resources
+    vram = max(0, visible_gpu - vram_reserve)
+    if vram_limit:
+        vram = min(vram, vram_limit)
+    ram = max(0, visible_ram - ram_reserve)
+    if policy == "manual":
+        if not MIN_WINDOW_FRAMES <= manual_frames < work.frames or overlap >= manual_frames:
+            raise ValueError(f"Manual window length must be at least {MIN_WINDOW_FRAMES}, less than the clip length, and greater than its overlap.")
+        candidates = [manual_frames]
+    elif policy == "single":
+        candidates = [work.frames]
+    else:
+        candidates = [work.frames, *range(MIN_WINDOW_FRAMES, work.frames, 17)]
+    best = None
+    sizes = []
+    max_windows = 0
+    for length in candidates:
+        if length < work.frames and length <= overlap:
+            continue
+        windows = layout(work.frames, length, overlap)
+        max_windows = max(max_windows, len(windows))
+        if policy == "manual" and len(windows) == 1:
+            raise ValueError("Manual window size rounds to the full clip on the H3 grid. Choose a shorter window.")
+        if exact_count is not None and len(windows) != exact_count:
+            continue
+        if len(windows) < prompt_count:
+            continue
+        actual = windows[0][1]
+        gpu, cpu = (math.ceil(value / MIB) for value in work.estimate(actual, len(windows) > 1))
+        sizes.append((gpu, cpu))
+        if gpu > vram or cpu > ram:
+            continue
+        tail_delta = abs(windows[-2][1] - windows[-1][0] - overlap) if len(windows) > 1 else 0
+        score = (len(windows), tail_delta, gpu)
+        if best is None or score < best[0]:
+            best = (score, WindowPlan(
+                work.frames, actual, overlap, ("average" if work.guides or any(load[1] for load in work.reference_loads)
+                                              else "pin") if blend == "auto" else blend,
+                windows, gpu, cpu, vram, visible_gpu, visible_ram, ram,
+            ))
+            if len(windows) == 1:
+                break
+    if best is not None:
+        return best[1]
+    if not sizes:
+        if exact_count is not None:
+            raise ValueError(f"Tela cannot fit exactly {exact_count} windows with these frame and overlap settings. Change the clip length, Window Length or Window Overlap.")
+        raise ValueError(f"{prompt_count} prompts need at least {prompt_count} windows. This configuration yields at most {max_windows}.")
+    gpu, cpu = min(sizes, key=lambda cost: max(cost[0] - vram, cost[1] - ram))
+    context = f" for exactly {exact_count} windows" if exact_count is not None else ""
+    if cpu > ram:
+        raise ValueError(f"Insufficient estimated system RAM{context}: {cpu} MiB needed and {ram} MiB available after reserve. Full-clip media buffers also require RAM.")
+    raise ValueError(f"Insufficient estimated CUDA VRAM{context}: {gpu} MiB needed and {vram} MiB available under the cap. Lower the resolution or adjust the window or cap.")
+
+
+def step_location(unit, total, plan):
+    """The callback's units flatten window/step; joint calls cover all windows."""
+    count = len(plan.windows)
+    if count == 1 or total % count:
+        return {"step": unit + 1, "steps": total}
+    base = total // count
+    warmup = base if plan.blend == "pin" else 0
+    if plan.blend == "warmup":
+        warmup = base if base <= 1 else base - max(1, base // 3)
+    if unit < warmup * count:
+        return {"step": unit % warmup + 1, "steps": base, "window": unit // warmup + 1, "windows": count}
+    return {"step": warmup + (unit - warmup * count) // count + 1, "steps": base, "joint": True, "windows": count}

@@ -1,0 +1,333 @@
+"""Process-isolated binding to the public Tela H3 ABI 5.
+
+The GPU, model and native allocations belong to this worker until it exits.
+The ComfyUI process can cancel an active render without interrupting ctypes.
+"""
+
+import ctypes as c
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import time
+
+
+RGB = c.POINTER(c.c_uint8)
+PCM = c.POINTER(c.c_float)
+
+
+class Picture(c.Structure):
+    _fields_ = [("rgb", RGB), ("width", c.c_int), ("height", c.c_int),
+                ("megapixels", c.c_double), ("window_mask", c.c_uint64)]
+
+
+class Video(c.Structure):
+    _fields_ = [("rgb", RGB), ("frames", c.c_int), ("width", c.c_int), ("height", c.c_int),
+                ("fps", c.c_float), ("megapixels", c.c_double), ("audio", PCM),
+                ("audio_samples", c.c_int), ("audio_rate", c.c_int), ("audio_channels", c.c_int),
+                ("window_mask", c.c_uint64)]
+
+
+class AudioRef(c.Structure):
+    _fields_ = [("pcm", PCM), ("samples", c.c_int), ("rate", c.c_int), ("channels", c.c_int)]
+
+
+class Inputs(c.Structure):
+    _fields_ = [("guide", RGB), ("guide_frames", c.c_int), ("guide_width", c.c_int),
+                ("guide_height", c.c_int), ("guide_fps", c.c_float), ("sheet", RGB),
+                ("sheet_width", c.c_int), ("sheet_height", c.c_int), ("prompt", c.c_char_p),
+                ("audio", PCM), ("audio_samples", c.c_int), ("audio_rate", c.c_int), ("audio_channels", c.c_int),
+                ("width", c.c_int), ("height", c.c_int), ("frames", c.c_int), ("seed", c.c_uint64),
+                ("request", c.c_char_p), ("sheets", c.POINTER(Picture)), ("sheet_count", c.c_int),
+                ("prompt_neg", c.c_char_p), ("cfg_scale", c.c_float), ("guides", c.POINTER(Video)),
+                ("guide_count", c.c_int), ("audio_refs", c.POINTER(AudioRef)), ("audio_ref_count", c.c_int)]
+
+
+class Outputs(c.Structure):
+    _fields_ = [("frames", RGB), ("frame_count", c.c_int), ("width", c.c_int), ("height", c.c_int),
+                ("audio", PCM), ("audio_samples", c.c_int), ("audio_rate", c.c_int), ("latent", PCM),
+                ("latent_floats", c.c_size_t), ("is_cache_hit", c.c_int), ("encode_ms", c.c_double),
+                ("pack_ms", c.c_double), ("sample_ms", c.c_double), ("decode_ms", c.c_double),
+                ("restore_ms", c.c_double), ("step_ms", c.POINTER(c.c_double)), ("steps", c.c_int),
+                ("peak_bytes", c.c_size_t)]
+
+
+class OutputSpec(c.Structure):
+    _fields_ = [("fps", c.c_float), ("latent_c", c.c_int), ("latent_t", c.c_int),
+                ("latent_h", c.c_int), ("latent_w", c.c_int), ("family", c.c_char_p)]
+
+
+class Progress(c.Structure):
+    _fields_ = [
+        ("stage", c.c_int), ("step", c.c_int), ("steps", c.c_int), ("block", c.c_int), ("blocks", c.c_int),
+        ("frames", c.c_int), ("width", c.c_int), ("height", c.c_int),
+        ("video_t", c.c_int), ("video_h", c.c_int), ("video_w", c.c_int), ("packed_rows", c.c_int),
+        ("resident_blocks", c.c_int), ("total_blocks", c.c_int), ("is_spark", c.c_int), ("spark_topk", c.c_float),
+        ("cc", c.c_int), ("gpu_name", c.c_char_p), ("quant", c.c_char_p), ("vram_budget", c.c_size_t),
+        ("stream_bytes", c.c_size_t), ("stage_ms", c.c_double), ("encode_ms", c.c_double),
+        ("dit_ms", c.c_double), ("decode_ms", c.c_double), ("denoised", PCM), ("is_device", c.c_int),
+        ("cuda_stream", c.c_void_p), ("label", c.c_char_p), ("decoded_rgb", RGB), ("decoded_w", c.c_int),
+        ("decoded_h", c.c_int), ("latent_channels", c.c_int), ("step_tflops", c.c_double),
+    ]
+
+
+CALLBACK = c.CFUNCTYPE(None, c.c_void_p, c.POINTER(Progress))
+ENCODE_START, ENCODE_DONE, SAMPLE_START, BLOCK, STEP_X0, DECODE_START, DECODE_DONE, DONE, CALIBRATE = range(9)
+
+
+def bind(library):
+    library.h3_abi_version.restype = c.c_uint32
+    abi = library.h3_abi_version()
+    if abi != 5:
+        raise RuntimeError(f"Expected Tela H3 ABI 5, found {abi}.")
+    for name, structure in (
+        ("inputs", Inputs), ("outputs", Outputs), ("picture", Picture), ("video", Video),
+        ("audio_ref", AudioRef), ("output_spec", OutputSpec), ("progress_event", Progress),
+    ):
+        measure = getattr(library, f"h3_{name}_bytes")
+        measure.restype = c.c_size_t
+        if measure() != c.sizeof(structure):
+            raise RuntimeError(f"Tela reported an incompatible ABI structure size: {name}")
+    library.h3_open_ex.argtypes = [c.POINTER(c.c_char_p), c.c_int, CALLBACK, c.c_void_p]
+    library.h3_open_ex.restype = c.c_void_p
+    library.h3_get_output_spec.argtypes = [c.c_void_p, c.POINTER(OutputSpec)]
+    library.h3_get_output_spec.restype = c.c_int
+    library.h3_render.argtypes = [c.c_void_p, c.POINTER(Inputs), c.POINTER(Outputs)]
+    library.h3_render.restype = c.c_int
+    library.h3_set_progress.argtypes = [c.c_void_p, CALLBACK, c.c_void_p]
+    library.h3_set_progress.restype = None
+    library.h3_error.argtypes = [c.c_void_p]
+    library.h3_error.restype = c.c_char_p
+    library.h3_close.argtypes = [c.c_void_p]
+    library.h3_close.restype = None
+    return abi
+
+
+def _native_option(option):
+    key, _, value = option.partition("=")
+    if os.name == "nt" and key in {
+        "checkpoint", "text-encoder", "video-vae", "video-vae-decode", "audio-vae",
+        "tokenizer", "first-frame", "last-frame", "lora",
+    }:
+        try:
+            encoded = value.encode("mbcs")
+            if encoded.decode("mbcs") == value:
+                return key.encode("ascii") + b"=" + encoded
+        except UnicodeError:
+            pass
+        raise ValueError(f"Tela's Windows binary cannot represent the {key} path in the system ANSI code page.")
+    return option.encode("utf-8")
+
+
+def _native_error(library, engine):
+    value = library.h3_error(engine) or b"Unknown Tela error."
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        return value.decode("mbcs" if os.name == "nt" else "utf-8", errors="replace")
+
+
+def _inputs(job, np):
+    keep = []
+
+    def array(name):
+        data = np.load(name, mmap_mode="r", allow_pickle=False)
+        keep.append(data)
+        return data
+
+    def audio(info):
+        if not info:
+            return AudioRef()
+        samples = array(info["file"])
+        return AudioRef(samples.ctypes.data_as(PCM), samples.shape[0], info["rate"], samples.shape[1])
+
+    pictures = []
+    for picture in job["pictures"]:
+        rgb = array(picture["file"])
+        pictures.append(Picture(rgb.ctypes.data_as(RGB), rgb.shape[1], rgb.shape[0],
+                                float(picture.get("megapixels", 0.0)), picture["window_mask"]))
+    guides = []
+    for guide in job["guides"]:
+        rgb = array(guide["file"])
+        sound = audio(guide.get("audio"))
+        guides.append(Video(rgb.ctypes.data_as(RGB), rgb.shape[0], rgb.shape[2], rgb.shape[1],
+                            24, 0, sound.pcm, sound.samples, sound.rate, sound.channels, guide["window_mask"]))
+    audio_refs = [audio(info) for info in job["audio_refs"]]
+    pictures = (Picture * len(pictures))(*pictures)
+    guides = (Video * len(guides))(*guides)
+    audio_refs = (AudioRef * len(audio_refs))(*audio_refs)
+    inputs = Inputs(
+        width=job["width"], height=job["height"], frames=job["frames"], seed=job["seed"],
+        prompt=job["prompt"].encode("utf-8"),
+        prompt_neg=job["negative_prompt"].encode("utf-8") if job.get("negative_prompt") else None,
+        cfg_scale=job.get("cfg", 1.0),
+        sheets=pictures if len(pictures) else None, sheet_count=len(pictures),
+        guides=guides if len(guides) else None, guide_count=len(guides),
+        audio_refs=audio_refs if len(audio_refs) else None, audio_ref_count=len(audio_refs),
+    )
+    return inputs, keep
+
+
+class PreviewCapture:
+    def __init__(self, np, directory, frames):
+        self.np = np
+        self.directory = directory
+        self.frames = frames
+        self.driver = None
+        self.next_capture = 0
+
+    def copy(self, event, seq):
+        if not self.frames or not event.denoised:
+            return False
+        t, h, w = event.video_t, event.video_h, event.video_w
+        if min(t, h, w) < 1 or event.latent_channels not in (0, 24):
+            return False
+        count = min(self.frames, t)
+        indices = self.np.linspace(0, t - 1, count).round().astype(int) if count < t else None
+        data = self.np.empty((24, count, h, w), dtype=self.np.float32)
+        if event.is_device:
+            self._device_copy(event, data, indices)
+        else:
+            view = self.np.ctypeslib.as_array(event.denoised, shape=(24 * t * h * w,)).reshape(24, t, h, w)
+            data[:] = view if indices is None else view[:, indices]
+        target = self.directory / "preview.npz"
+        with (self.directory / "preview.part").open("wb") as output:
+            self.np.savez(output, seq=seq, latent=data.transpose(1, 0, 2, 3))
+        os.replace(self.directory / "preview.part", target)
+        return True
+
+    def _device_copy(self, event, data, indices):
+        if self.driver is None:
+            self.driver = c.WinDLL("nvcuda.dll") if os.name == "nt" else c.CDLL("libcuda.so.1")
+            self.driver.cuStreamSynchronize.argtypes = [c.c_void_p]
+            self.driver.cuStreamSynchronize.restype = c.c_int
+            self.driver.cuMemcpyDtoH_v2.argtypes = [c.c_void_p, c.c_uint64, c.c_size_t]
+            self.driver.cuMemcpyDtoH_v2.restype = c.c_int
+        code = self.driver.cuStreamSynchronize(event.cuda_stream)
+        if code:
+            raise RuntimeError(f"CUDA stream synchronization failed ({code}).")
+        source = c.cast(event.denoised, c.c_void_p).value
+        plane = event.video_h * event.video_w * c.sizeof(c.c_float)
+        if indices is None:
+            code = self.driver.cuMemcpyDtoH_v2(data.ctypes.data, source, data.nbytes)
+            if code:
+                raise RuntimeError(f"CUDA preview read failed ({code}).")
+            return
+        for channel in range(24):
+            for offset, index in enumerate(indices):
+                src = source + (channel * event.video_t + int(index)) * plane
+                dst = data.ctypes.data + (channel * len(indices) + offset) * plane
+                code = self.driver.cuMemcpyDtoH_v2(dst, src, plane)
+                if code:
+                    raise RuntimeError(f"CUDA preview read failed ({code}).")
+
+
+def _write_outputs(directory, job, output, np):
+    shape = (24, (job["frames"] - 5) // 17 * 5 + 2, job["height"] // 16, job["width"] // 16)
+    if ((output.width, output.height, output.frame_count) != (job["width"], job["height"], job["frames"])
+            or not output.frames or not output.latent or output.latent_floats != math.prod(shape)):
+        raise RuntimeError("Tela returned incomplete or mismatched H3 frames or latent.")
+    fp_shape = (output.frame_count, output.height, output.width, 3)
+    frames = np.ctypeslib.as_array(output.frames, shape=(math.prod(fp_shape),)).reshape(fp_shape)
+    latent = np.ctypeslib.as_array(output.latent, shape=(output.latent_floats,)).reshape(shape)
+    np.save(directory / "frames.npy", frames, allow_pickle=False)
+    np.save(directory / "latent.npy", latent, allow_pickle=False)
+    rate = 32000
+    if output.audio and output.audio_samples > 0 and output.audio_rate > 0:
+        audio = np.ctypeslib.as_array(output.audio, shape=(output.audio_samples * 2,)).reshape(-1, 2)
+        np.save(directory / "audio.npy", audio, allow_pickle=False)
+        rate = output.audio_rate
+    return rate
+
+
+def render(directory, job, library):
+    import numpy as np
+
+    inputs, keep_alive = _inputs(job, np)
+    options = (c.c_char_p * len(job["options"]))(*(_native_option(value) for value in job["options"]))
+    capture = PreviewCapture(np, directory, job["preview_frames"])
+    with (directory / "events.ndjson").open("w", encoding="utf-8", buffering=1) as events:
+        def emit(data):
+            events.write(json.dumps(data, allow_nan=False) + "\n")
+
+        times = []
+        callback_error = None
+        stages = {ENCODE_START: "encode", SAMPLE_START: "sample", DECODE_START: "decode", CALIBRATE: "calibrate"}
+
+        @CALLBACK
+        def progress(_context, pointer):
+            nonlocal callback_error
+            if not pointer:
+                return
+            ev = pointer.contents
+            try:
+                if ev.stage in stages:
+                    emit({"phase": stages[ev.stage], "total": ev.steps})
+                elif ev.stage == STEP_X0:
+                    ms = ev.stage_ms if math.isfinite(ev.stage_ms) and ev.stage_ms >= 0 else None
+                    times.append(ms)
+                    step = {"phase": "step", "index": ev.step, "total": ev.steps,
+                            "completed": len(times), "ms": ms}
+                    try:
+                        now = time.monotonic()
+                        if (capture.frames and now >= capture.next_capture
+                                and not (directory / "preview.npz").exists()
+                                and not (directory / "preview.disabled").exists()):
+                            step["preview"] = capture.copy(ev, len(times))
+                            if step["preview"]:
+                                capture.next_capture = now + 1.0
+                    except (OSError, RuntimeError, ValueError) as error:
+                        capture.frames = 0
+                        emit({"phase": "preview_error", "message": str(error)})
+                    emit(step)
+            except Exception as error:
+                callback_error = str(error)
+
+        engine = library.h3_open_ex(options, len(options), progress, None)
+        if not engine:
+            raise RuntimeError(_native_error(library, None))
+        try:
+            spec = OutputSpec()
+            if library.h3_get_output_spec(engine, c.byref(spec)) or (spec.family, spec.latent_c, spec.fps) != (b"h3", 24, 24):
+                raise RuntimeError("Select a Tela-compatible MiniMax H3 audio-video checkpoint.")
+            result = Outputs()
+            if library.h3_render(engine, c.byref(inputs), c.byref(result)):
+                raise RuntimeError(_native_error(library, engine))
+            if callback_error:
+                raise RuntimeError(f"Tela callback transport failed: {callback_error}")
+            native_times = [result.step_ms[i] for i in range(result.steps)] if result.step_ms else []
+            timings_match = len(native_times) == len(times) and all(
+                observed is not None and math.isclose(observed, returned, abs_tol=0.1)
+                for observed, returned in zip(times, native_times)
+            )
+            emit({"phase": "output"})
+            rate = _write_outputs(directory, job, result, np)
+            emit({"phase": "done", "audio_rate": rate, "completed": len(native_times),
+                  "timings_match": timings_match, "peak_mib": round(result.peak_bytes / 1048576)})
+        finally:
+            library.h3_set_progress(engine, CALLBACK(), None)
+            library.h3_close(engine)
+            del keep_alive
+
+
+def main():
+    verify = sys.argv[1] == "--verify"
+    config = None if verify else Path(sys.argv[1])
+    job = None if verify else json.loads(config.read_text(encoding="utf-8"))
+    library_path = Path(sys.argv[2] if verify else job["library"]).resolve()
+    directory_handle = os.add_dll_directory(str(library_path.parent)) if os.name == "nt" else None
+    try:
+        library = c.CDLL(str(library_path))
+        abi = bind(library)
+        if verify:
+            print(abi)
+        else:
+            render(config.parent, job, library)
+    finally:
+        if directory_handle:
+            directory_handle.close()
+
+
+if __name__ == "__main__":
+    main()
