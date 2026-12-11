@@ -228,12 +228,12 @@ function samplerWidgetValues(data, widgets) {
         const common = ["window_count", "reference_selection", "ref_image_size", "scheduler",
             "video_shift", "attention", "vram_limit_gb"];
         const selectionModes = ["mentioned", "connected"];
-        // Older positional saves can be identified by the slot for Reference Selection.
+        // Older positional saves had numeric `seed` at slot 6 and can be identified by Reference Selection.
         let fields;
-        if (selectionModes.includes(values[11])) {
+        if (typeof values[6] === "number" && selectionModes.includes(values[11])) {
             fields = [...leading, "native_sampler", ...common, "use_guide_audio", "ram_budget_gb",
                 "audio_mode", "cfg", "negative_prompt", "audio_shift", "keyframe_until"];
-        } else if (selectionModes.includes(values[10])) {
+        } else if (typeof values[6] === "number" && selectionModes.includes(values[10])) {
             fields = [...leading, ...common, "vram_reserve_gb", "ram_reserve_gb", "use_guide_audio"];
             if (values.length >= 26) {
                 fields.push("ram_budget_gb", "audio_mode", "cfg", "negative_prompt", "audio_shift",
@@ -1648,6 +1648,8 @@ function attachEngineManager(node) {
         badge.className = "tela-badge" + (tone ? " " + tone : "");
     };
 
+    let canUpgrade = false;
+
     const renderReport = report => {
         browseBtn.hidden = !report.allow_upload;
         msg.className = "tela-tool-msg";
@@ -1656,13 +1658,27 @@ function attachEngineManager(node) {
             pathInput.value = report.custom_path;
         }
         if (report.phase === "ready") {
-            setBadge(`Ready · v${report.version}`, "ok");
+            canUpgrade = Boolean(report.update_available);
+            if (canUpgrade && report.target_version) {
+                setBadge(`Update · v${report.version} → v${report.target_version}`, "warn");
+                installBtn.textContent = `Update to ${report.target_version}`;
+                installBtn.classList.add("primary");
+            } else {
+                setBadge(`Ready · v${report.version}`, "ok");
+                installBtn.textContent = "Auto Install";
+                installBtn.classList.remove("primary");
+            }
             versionVal.textContent = `Tela ${report.version} (ABI v${report.abi})`;
             const totalGb = report.vram_total_mib ? ` / ${gb(report.vram_total_mib)} GB` : "";
             gpuVal.textContent = `${report.gpu} · ${gb(report.vram_mib)} GB${totalGb} free`;
             pathVal.textContent = report.executable || "—";
-            msg.textContent = "";
+            msg.textContent = canUpgrade && report.target_version
+                ? `Tela ${report.target_version} is available. Click Update to install it.`
+                : "";
         } else if (report.phase === "missing") {
+            canUpgrade = false;
+            installBtn.textContent = "Auto Install";
+            installBtn.classList.add("primary");
             setBadge("Not Found", "warn");
             versionVal.textContent = "—";
             gpuVal.textContent = "—";
@@ -1676,6 +1692,9 @@ function attachEngineManager(node) {
                 progressBar.style.width = `${Math.min(100, Math.round(100 * report.bytes / report.total))}%`;
             }
         } else {
+            canUpgrade = false;
+            installBtn.textContent = "Auto Install";
+            installBtn.classList.remove("primary");
             setBadge("Error", "err");
             msg.className = "tela-tool-msg err";
             msg.textContent = report.message || "Engine check failed.";
@@ -1739,7 +1758,7 @@ function attachEngineManager(node) {
             }
         }, 550);
         try {
-            renderReport(await request("engine", {}));
+            renderReport(await request("engine", canUpgrade ? { upgrade: true } : {}));
         } finally {
             finished = true;
             clearInterval(timer);

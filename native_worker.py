@@ -107,7 +107,7 @@ def _native_option(option):
     key, _, value = option.partition("=")
     if os.name == "nt" and key in {
         "checkpoint", "text-encoder", "video-vae", "video-vae-decode", "audio-vae",
-        "tokenizer", "first-frame", "last-frame", "lora",
+        "tokenizer", "first-frame", "last-frame", "lora", "plato-key",
     }:
         try:
             encoded = value.encode("mbcs")

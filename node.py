@@ -1,6 +1,7 @@
 """The single public ComfyUI node and its in-node controls."""
 
 import asyncio
+import json
 import os
 from pathlib import Path
 import shutil
@@ -25,6 +26,7 @@ INSPECTOR_ID = "ComfyTelaModelInspector"
 PREFIX = "/comfy-tela"
 EVENT = "comfy-tela.status"
 SELECT = "(select a safetensors file)"
+NONE = "(none)"
 _ROUTE_SERVERS = set()
 WINDOWS = io.Custom("TELA_WINDOWS")
 LORAS = io.Custom("TELA_LORAS")
@@ -43,6 +45,14 @@ def _enum(input_id, choices, **options):
 def _models(input_id, directory, preferred, label):
     choices = [name for name in folder_paths.get_filename_list(directory) if name.lower().endswith(".safetensors")]
     return _enum(input_id, [SELECT, *choices], display_name=label, default=preferred if preferred in choices else SELECT)
+
+
+def _plato_keys(input_id, label):
+    return _enum(
+        input_id, [NONE, *backend.plato_key_choices()], display_name=label, default=NONE,
+        optional=True, advanced=True,
+        tooltip="Optional Plato Key projection .safetensors for smaller Qwen3-VL text encoders (Tela 0.5.19+). Searches models/plato_keys and models/text_encoders.",
+    )
 
 
 class TelaWindow(io.ComfyNode):
@@ -325,6 +335,11 @@ class TelaH3Sampler(io.ComfyNode):
                                optional=True, advanced=True, tooltip="0 keeps keyframes throughout. Otherwise releases them below this sigma."),
                 io.String.Input("negative_prompt", display_name="Negative Prompt", default="", multiline=True, optional=True,
                                 advanced=True, tooltip="Used when CFG is greater than 1."),
+                io.Boolean.Input("swiglu_quant", display_name="SwiGLU Quant", default=True, optional=True, advanced=True,
+                                 tooltip="Fused SwiGLU activation quantization (Tela 0.5.19+). Disable for finer skin/grain texture on INT8 checkpoints."),
+                io.String.Input("audio_lock_window", display_name="Audio Lock Window", default="", optional=True, advanced=True,
+                                tooltip="Partial dialogue lock window in Forced Audio Mode (Tela 0.5.19+), e.g. 0.4s-2.8s or 400ms-2800ms."),
+                _plato_keys("plato_key", "Plato Key"),
             ],
             outputs=[
                 io.Latent.Output("video_latent", display_name="Video Latent"),
@@ -350,6 +365,15 @@ class TelaH3Sampler(io.ComfyNode):
             except (OSError, ValueError):
                 return float("nan")
             paths.append((stat.st_mtime_ns, stat.st_size, stat.st_ino))
+        plato = inputs.get("plato_key")
+        if plato and plato != NONE:
+            if not isinstance(plato, str):
+                return float("nan")
+            try:
+                stat = backend.plato_key_path(plato).stat()
+            except (OSError, ValueError):
+                return float("nan")
+            paths.append((stat.st_mtime_ns, stat.st_size, stat.st_ino))
         return paths
 
     @classmethod
@@ -359,7 +383,7 @@ class TelaH3Sampler(io.ComfyNode):
                 vram_limit_gb=0, use_guide_audio=False,
                 scheduler="tela", reference_selection="mentioned", ref_image_size="auto", ram_budget_gb=0,
                 audio_mode="generate", cfg=1.0, negative_prompt="", audio_shift=3.0, keyframe_until=0,
-                native_sampler="euler"):
+                native_sampler="euler", swiglu_quant=True, audio_lock_window="", plato_key=NONE):
         server = PromptServer.instance
         client = server.client_id
         unique_id = cls.hidden.unique_id
@@ -435,6 +459,7 @@ class TelaH3Sampler(io.ComfyNode):
                 sampling.gb_to_mib, (0 if vram_limit_gb is None else vram_limit_gb, ram_budget_gb))
             vram_reserve, ram_reserve = 512, 2048
             text = backend.model_path("text_encoders", text_encoder)
+            plato_path = backend.plato_key_path(plato_key) if plato_key and plato_key != NONE else None
             vae = backend.model_path("vae", video_vae)
             sound_model = backend.model_path("vae", audio_vae) if audio_mode != "none" else None
             active_loras = []
@@ -448,6 +473,9 @@ class TelaH3Sampler(io.ComfyNode):
                 exact_count = len(entries)
             window_frames = window_frames or 90
             frames = sampling.total_frames_for_windows(len(entries), window_frames, window_overlap)
+            audio_lock = sampling.parse_audio_lock_window(audio_lock_window, duration_ms=frames * 1000.0 / sampling.FPS)
+            if audio_lock is not None and audio_mode != "forced":
+                raise ValueError("Audio Lock Window requires Audio Mode set to forced.")
             parts = sampling.prompt_parts(window_prompts, strict=exact_count is not None)
             if scheduler not in SCHEDULERS:
                 raise ValueError("Unknown Scheduler. Choose Tela or one of the listed ComfyUI schedules.")
@@ -595,6 +623,14 @@ class TelaH3Sampler(io.ComfyNode):
             engine_patch = runtime._supported_patch(engine.version)
             if ram_budget and (engine_patch is None or engine_patch < 9):
                 raise ValueError("RAM Budget requires Tela 0.5.9 or later.")
+            if sampler == "res_2s" and (engine_patch is None or engine_patch < 19):
+                raise ValueError("res_2s sampler requires Tela 0.5.19 or later.")
+            if not swiglu_quant and (engine_patch is None or engine_patch < 19):
+                raise ValueError("Disabling SwiGLU Quant requires Tela 0.5.19 or later.")
+            if audio_lock is not None and (engine_patch is None or engine_patch < 19):
+                raise ValueError("Audio Lock Window requires Tela 0.5.19 or later.")
+            if plato_path is not None and (engine_patch is None or engine_patch < 19):
+                raise ValueError("Plato Key requires Tela 0.5.19 or later.")
             total = resources.get("vram_total_mib", resources["vram_mib"])
             vram_limit, vram_reserve = sampling.clamp_vram(total, vram_limit, vram_reserve)
             report({"phase": "vram", "total": total, "limit": vram_limit, "reserve": vram_reserve})
@@ -636,13 +672,17 @@ class TelaH3Sampler(io.ComfyNode):
                     f"tokenizer={engine.root / 'assets' / 'qwen2-tokenizer'}", f"device={device}",
                     f"sampler={sampler}", knots, f"shift={video_shift:g}/{audio_shift:g}", "lora=none",
                     *(f"lora={path}:{strength:g}" + (":branch" if mode == "branch" else "") for path, strength, mode in active_loras),
-                    f"audio={audio_mode}",
+                    f"audio=forced:{audio_lock}" if audio_lock else f"audio={audio_mode}",
                     f"vram-budget={plan.vram_cap_mib}mb", f"window-frames={plan.window_frames}",
                     f"window-overlap={plan.overlap}", f"window-blend={plan.blend}",
                     f"guide-megapixels={sampling.GUIDE_MEGAPIXELS:g}", "preview=off", *extras,
                 ]
                 if sound_model is not None:
                     options.append(f"audio-vae={sound_model.resolve()}")
+                if plato_path is not None:
+                    options.append(f"plato-key={plato_path.resolve()}")
+                if not swiglu_quant:
+                    options.append("swiglu-quant=off")
                 if ram_budget:
                     options.append(f"ram-budget={ram_budget}mb")
                 if keyframe_until:
@@ -651,7 +691,7 @@ class TelaH3Sampler(io.ComfyNode):
                     options.append("spark=on" if attention == "spark" else "spark=off")
                 job = {
                     "library": str(engine.library), "options": options, "width": width, "height": height, "frames": frames,
-                    "seed": seed, "prompt": sampling.render_prompt(parts), "pictures": refs, "guides": guide_files,
+                    "seed": seed, "sampler": sampler, "prompt": sampling.render_prompt(parts), "pictures": refs, "guides": guide_files,
                     "cfg": cfg, "negative_prompt": negative_prompt if cfg > 1 else "",
                     "audio_refs": audio_files, "preview_frames": preview_cfg["preview_frames"] if client is not None else 0,
                 }
@@ -710,6 +750,7 @@ def register_routes():
     async def engine_status(request):
         status = runtime.install_status()
         meta = {"custom_path": runtime.get_custom_executable(), "install_dir": str(runtime.INSTALL_DIR),
+                "target_version": runtime.VERSION,
                 "allow_upload": os.environ.get("TELA_ALLOW_ENGINE_UPLOAD") == "1"}
         if request.query.get("progress") == "1" and status["phase"] in ("download", "extract", "verify"):
             return web.json_response({**meta, **status})
@@ -752,11 +793,21 @@ def register_routes():
     @routes.post(PREFIX + "/engine")
     async def engine_install(request):
         global _install_task
+        upgrade = False
+        try:
+            raw = await request.text()
+            if raw.strip():
+                data = json.loads(raw)
+                if not isinstance(data, dict):
+                    raise ValueError("Expected a JSON object.")
+                upgrade = bool(data.get("upgrade"))
+        except (ValueError, TypeError) as error:
+            return web.json_response({"phase": "error", "message": str(error)}, status=400)
         if _install_task is None or _install_task.done():
             async def install():
                 try:
                     device = await asyncio.to_thread(backend.cuda_device)
-                    await asyncio.to_thread(runtime.ensure, device)
+                    await asyncio.to_thread(runtime.ensure, device, upgrade=upgrade)
                 except (OSError, RuntimeError, ValueError) as error:
                     return str(error)
                 return None

@@ -114,10 +114,23 @@ class SamplingTests(unittest.TestCase):
 
         self.assertEqual(sampling.sampler_name(Selected()), "euler")
         self.assertEqual(sampling.sampler_name("piflow"), "piflow")
+        self.assertEqual(sampling.sampler_name("res_2s"), "res_2s")
         for name in ("euler_ancestral", "res_multistep", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde", "er_sde"):
             self.assertEqual(sampling.sampler_name(name), name)
         with self.assertRaisesRegex(ValueError, "supported Tela sampler"):
             sampling.sampler_name("unsupported")
+
+    def test_audio_lock_window_validation(self):
+        self.assertIsNone(sampling.parse_audio_lock_window(""))
+        self.assertIsNone(sampling.parse_audio_lock_window("   "))
+        self.assertEqual(sampling.parse_audio_lock_window("0.4s-2.8s", duration_ms=3750), "0.4s-2.8s")
+        self.assertEqual(sampling.parse_audio_lock_window(" 400ms - 2800ms ", duration_ms=3750), "400ms-2800ms")
+        self.assertEqual(sampling.parse_audio_lock_window("0s-10s", duration_ms=3750), "0s-10s")
+        for bad in ("400-2800", "400.5ms-800ms", "2s-1s", "1s-1s", "-1s-2s", "1s-2s-3s", "0.4s-2s\x00"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                sampling.parse_audio_lock_window(bad, duration_ms=3750)
+        with self.assertRaisesRegex(ValueError, "past output duration"):
+            sampling.parse_audio_lock_window("4s-5s", duration_ms=3750)
 
     def test_pins_keep_unmentioned_pictures_and_native_anchor_numbers(self):
         pictures = [("ref", "全局图像 1", None), ("pin", "全局图像 2", None)]
@@ -202,12 +215,39 @@ class SamplingTests(unittest.TestCase):
     def test_step_scopes(self):
         work = sampling.Workload(960, 544, 158)
         params = {"policy": "manual", "manual_frames": 90}
+        single = sampling.plan_windows(sampling.Workload(960, 544, 90), 1, (24000, 32000))
         pin = sampling.plan_windows(work, 2, (24000, 32000), blend="pin", **params)
         joint = sampling.plan_windows(work, 2, (24000, 32000), blend="average", **params)
         warmup = sampling.plan_windows(work, 2, (24000, 32000), blend="warmup", **params)
         self.assertEqual(sampling.step_location(4, 8, pin)["window"], 2)
         self.assertEqual(sampling.step_location(5, 8, joint)["step"], 3)
         self.assertTrue(sampling.step_location(7, 8, warmup)["joint"])
+        # res_2s emits 2-stage NFE units (2 * steps - 1 per window).
+        self.assertEqual(
+            [sampling.step_location(u, 7, single, sampler="res_2s") for u in (1, 3, 5, 6)],
+            [{"step": s, "steps": 4} for s in (1, 2, 3, 4)],
+        )
+        self.assertEqual(sampling.step_location(0, 1, single, sampler="res_2s"), {"step": 1, "steps": 1})
+        self.assertEqual(
+            sampling.step_location(13, 14, pin, sampler="res_2s"),
+            {"step": 4, "steps": 4, "window": 2, "windows": 2},
+        )
+        self.assertEqual(
+            [sampling.step_location(u, 14, joint, sampler="res_2s")["step"] for u in (3, 7, 11, 13)],
+            [1, 2, 3, 4],
+        )
+        self.assertEqual(
+            sampling.step_location(15, 22, warmup, sampler="res_2s"),
+            {"step": 4, "steps": 6, "window": 2, "windows": 2},
+        )
+        self.assertEqual(
+            sampling.step_location(19, 22, warmup, sampler="res_2s"),
+            {"step": 5, "steps": 6, "joint": True, "windows": 2},
+        )
+        self.assertEqual(
+            sampling.step_location(21, 22, warmup, sampler="res_2s"),
+            {"step": 6, "steps": 6, "joint": True, "windows": 2},
+        )
 
     def test_exact_window_count_disables_autosplitting_and_checks_manual_geometry(self):
         work = sampling.Workload(960, 544, 158)
@@ -334,7 +374,7 @@ class RuntimeTests(unittest.TestCase):
             tokenizer.mkdir(parents=True)
             for filename in ("vocab.json", "merges.txt"):
                 (tokenizer / filename).touch()
-            for version in ("0.5.5", "0.5.6", "0.5.7", "0.5.12", "0.5.16"):
+            for version in ("0.5.5", "0.5.6", "0.5.7", "0.5.12", "0.5.16", "0.5.19"):
                 with self.subTest(version=version):
                     cli = CompletedProcess([], 0, f"sfumato tela {version} (abi v5)\n", "")
                     native = CompletedProcess([], 0, "5\n", "")
@@ -379,6 +419,46 @@ class RuntimeTests(unittest.TestCase):
                 zip_file.writestr("../unexpected", b"bad")
             with self.assertRaisesRegex(RuntimeError, "Invalid path"):
                 runtime._extract(archive, dest)
+
+    def test_cuda_variant_selection_and_upgrade_flow(self):
+        with patch.dict(runtime.os.environ, {"TELA_CUDA": "cu134"}):
+            self.assertEqual(runtime._cuda_variant(), "cu134")
+            self.assertIn("cu134", runtime._release_asset("linux")[0])
+        with patch.dict(runtime.os.environ, {"TELA_CUDA": "cu128"}):
+            self.assertEqual(runtime._cuda_variant(), "cu128")
+            self.assertIn("cu128", runtime._release_asset("win32")[0])
+        with patch.dict(runtime.os.environ, {"TELA_CUDA": "cu999"}):
+            with self.assertRaisesRegex(ValueError, "TELA_CUDA"):
+                runtime._cuda_variant()
+        smi_13 = CompletedProcess([], 0, "| NVIDIA-SMI 580.12  Driver Version: 580.12  CUDA Version: 13.4 |\n", "")
+        smi_12 = CompletedProcess([], 0, "| NVIDIA-SMI 570.12  Driver Version: 570.12  CUDA Version: 12.8 |\n", "")
+        with patch.dict(runtime.os.environ, {"TELA_CUDA": ""}), patch.object(runtime.subprocess, "run", return_value=smi_13):
+            self.assertEqual(runtime._cuda_variant(), "cu134")
+        with patch.dict(runtime.os.environ, {"TELA_CUDA": ""}), patch.object(runtime.subprocess, "run", return_value=smi_12):
+            self.assertEqual(runtime._cuda_variant(), "cu128")
+        with patch.dict(runtime.os.environ, {"TELA_CUDA": ""}), patch.object(runtime.subprocess, "run", side_effect=OSError):
+            self.assertEqual(runtime._cuda_variant(), "cu128")
+        self.assertEqual(len(runtime._accepted_checksums("linux")), 2)
+        self.assertEqual(len(runtime._accepted_checksums("win32")), 2)
+        with patch.dict(runtime.os.environ, {"TELA_EXECUTABLE": ""}), \
+             patch.object(runtime, "get_custom_executable", return_value=""):
+            self.assertTrue(runtime.update_available("0.5.16"))
+            self.assertFalse(runtime.update_available(runtime.VERSION))
+        with patch.dict(runtime.os.environ, {"TELA_EXECUTABLE": "/custom/tela"}):
+            self.assertFalse(runtime.update_available("0.5.16"))
+            with self.assertRaisesRegex(RuntimeError, "TELA_EXECUTABLE"):
+                runtime.ensure(0, upgrade=True)
+        old = runtime.Runtime(Path("/tmp/tela"), Path("/tmp/libh3.so"), Path("/tmp"), "0.5.16")
+        new = runtime.Runtime(Path("/tmp/tela19"), Path("/tmp/libh3.so"), Path("/tmp"), runtime.VERSION)
+        with patch.dict(runtime.os.environ, {"TELA_EXECUTABLE": "", "TELA_AUTO_DOWNLOAD": "1"}), \
+             patch.object(runtime, "get_custom_executable", return_value=""), \
+             patch.object(runtime, "discover", return_value=old), \
+             patch.object(runtime, "doctor", return_value={"version": "0.5.16"}), \
+             patch.object(runtime, "_install", return_value=(new, {"version": runtime.VERSION})) as install:
+            self.assertEqual(runtime.ensure(0, upgrade=False)[0], old)
+            install.assert_not_called()
+            self.assertEqual(runtime.ensure(0, upgrade=True)[0], new)
+            install.assert_called_once()
 
 
 if __name__ == "__main__":

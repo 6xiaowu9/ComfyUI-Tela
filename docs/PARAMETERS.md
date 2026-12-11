@@ -20,7 +20,7 @@
 | Output Soundtrack | Optional track trimmed or padded to match the returned video's duration. It does not determine the reference mode. |
 | Audio Mode | Defaults to `generate`. `none` skips native audio and its reference conditioning, returning no audio unless Output Soundtrack is connected. `forced` conditions on one reference audio track or one enabled reference video soundtrack. |
 | Seed | Defaults to `1` with built-in `control_after_generate` (`fixed` / `increment` / `decrement` / `randomize`). Both controls disable automatically when an external INT is linked. |
-| Sampler | Built-in menu with the nine supported Tela samplers. Defaults to `euler`. Legacy Sampler connections in older workflows take precedence. |
+| Sampler | Built-in menu with the ten supported Tela samplers. Defaults to `euler`. Legacy Sampler connections in older workflows take precedence. |
 | Steps, Custom Sigmas | Defaults to 25 steps. When SIGMAS is linked, Steps syncs to the custom sigma count and disables automatically. |
 | Scheduler | Defaults to `tela`. ComfyUI schedules include `simple`, `normal`, `sgm_uniform`, `karras`, and `exponential`. Custom Sigmas take precedence. |
 | Video Shift, Audio Shift, Attention | The two clock shifts default to 12 and 3. Select `auto`, `dense`, or `spark` for Attention. |
@@ -28,6 +28,9 @@
 | VRAM Budget (GB) | Defaults to `0` to use available VRAM after the built-in 512 MiB reserve. A positive value caps the budget for this render. The API key is `vram_limit_gb`. |
 | RAM Budget (GB) | Defaults to `0` for Tela's default, including `TELA_RAM_BUDGET`. Positive values set native `ram-budget` on Tela 0.5.9+. Set `TELA_SPILL_DIR` locally to choose the spill directory. |
 | Use Reference Video Audio | Include the reference video's soundtrack. Off (`false`) by default. |
+| SwiGLU Quant | Advanced (Tela 0.5.19+). Defaults to `true` for fused SwiGLU activation quantization in the quantized DiT MLP. Disable (`false`) for finer skin and grain texture on INT8 checkpoints. |
+| Audio Lock Window | Advanced (Tela 0.5.19+). Partial dialogue lock interval in `forced` Audio Mode, e.g. `0.4s-2.8s` or `400ms-2800ms`. Locks only `[start, end)` from the forced audio track while regenerating ambience/SFX outside the window. |
+| Plato Key | Advanced (Tela 0.5.19+). Optional Plato Key projection `.safetensors` from `models/plato_keys` or `models/text_encoders` to pair smaller Qwen3-VL 2B/4B/8B text encoders with H3 DiT checkpoints. |
 
 The reference mode is inferred from the inputs, then displayed on the sampler. The sampler outputs Video Latent, Audio, Images, and Live Preview, in that order. **Inspect Model** checks `.comfy_quant`. **Repair copy** writes a `.tela-fixed.safetensors` file. **Repair in place** asks for confirmation before overwriting.
 
@@ -40,6 +43,7 @@ The **Sampler** decides how each step updates the latent. The **Scheduler** sets
 | `euler` | Uses first-order Euler updates. A starting point for base H3 models. |
 | `lcm` | Uses Latent Consistency sampling for compatible few-step distilled models. |
 | `piflow` | Uses PiFlow updates for compatible pi-H3 models. |
+| `res_2s` | Two-stage exponential Runge-Kutta (RES4LYF) 0-history sampler (Tela 0.5.19+). Works with all window blend modes. |
 | `euler_ancestral` | Uses stochastic ancestral Euler and works with all window blend modes. |
 | `res_multistep`, `dpmpp_2m`, `dpmpp_2m_sde`, `dpmpp_3m_sde`, `er_sde` | Multistep solvers with history. Use a single window or `pin` for multiple windows. |
 
@@ -52,7 +56,7 @@ The **Sampler** decides how each step updates the latent. The **Scheduler** sets
 | `karras` | Distributes steps across the sigma range using a Karras curve. |
 | `exponential` | Samples the log-sigma range at evenly spaced intervals. |
 
-The node sends `shift=video_value/audio_value`, which defaults to `12/3`. With **Scheduler = tela**, Tela builds the video sigma schedule. **Custom Sigmas** overrides the video schedule. Audio Shift still controls the video-to-audio sigma mapping. The custom values must decrease strictly within `[0, 1]` and end at `0`. The step count is the sequence length minus one. [Tela CLI](https://github.com/sfumato-ai/tela/blob/v0.5.16/docs/cli.md#core-flags)
+The node sends `shift=video_value/audio_value`, which defaults to `12/3`. With **Scheduler = tela**, Tela builds the video sigma schedule. **Custom Sigmas** overrides the video schedule. Audio Shift still controls the video-to-audio sigma mapping. The custom values must decrease strictly within `[0, 1]` and end at `0`. The step count is the sequence length minus one. [Tela CLI](https://github.com/sfumato-ai/tela/blob/v0.5.19/docs/cli.md#core-flags)
 
 ### Attention and Reference Selection
 
@@ -128,7 +132,7 @@ Sampling captures a snapshot at each step when preview latents are available. Wh
 
 ## Tela Engine Manager
 
-Use **Check Engine** to check the current engine or **Auto Install** to install the official release. An administrator can configure a manual installation on the server with `TELA_EXECUTABLE`. Existing paths in `.runtime/config.json` are still read, with fallback to installed versions and the system PATH when invalid. Set `TELA_ALLOW_ENGINE_UPLOAD=1` in trusted deployments to enable uploads of the SHA-256 verified official package for the server platform.
+Use **Check Engine** to check the current engine, **Auto Install** to install the official release, or **Update to 0.5.19** to upgrade an older managed runtime. Automatic downloads select `cu134` on CUDA 13.0+ drivers and `cu128` otherwise (`TELA_CUDA=cu134|cu128` overrides this). An administrator can configure a manual installation on the server with `TELA_EXECUTABLE`. Existing paths in `.runtime/config.json` are still read, with fallback to installed versions and the system PATH when invalid. Set `TELA_ALLOW_ENGINE_UPLOAD=1` in trusted deployments to enable uploads of the SHA-256 verified official `cu128` or `cu134` package for the server platform.
 
 ## Tela Model Inspector
 

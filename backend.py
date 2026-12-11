@@ -46,6 +46,51 @@ def model_path(category, name):
     return Path(folder_paths.get_full_path_or_raise(category, name)).absolute()
 
 
+def _plato_keys_dir():
+    models_dir = getattr(folder_paths, "models_dir", None)
+    if not models_dir:
+        return None
+    directory = Path(models_dir) / "plato_keys"
+    return directory if directory.is_dir() else None
+
+
+def plato_key_choices():
+    choices = []
+    seen = set()
+    if "plato_keys" in getattr(folder_paths, "folder_names_and_paths", {}):
+        for name in folder_paths.get_filename_list("plato_keys"):
+            if name.lower().endswith(".safetensors") and name not in seen:
+                choices.append(name)
+                seen.add(name)
+    elif directory := _plato_keys_dir():
+        for path in sorted(directory.rglob("*.safetensors")):
+            if path.is_file():
+                rel = path.relative_to(directory).as_posix()
+                if rel not in seen:
+                    choices.append(rel)
+                    seen.add(rel)
+    for name in folder_paths.get_filename_list("text_encoders"):
+        if name.lower().endswith(".safetensors") and name not in seen:
+            choices.append(name)
+            seen.add(name)
+    return choices
+
+
+def plato_key_path(name):
+    if not isinstance(name, str) or not name.lower().endswith(".safetensors"):
+        raise ValueError("Select a Plato Key .safetensors file from ComfyUI's plato_keys or text_encoders directory.")
+    if "plato_keys" in getattr(folder_paths, "folder_names_and_paths", {}):
+        if name in folder_paths.get_filename_list("plato_keys"):
+            return Path(folder_paths.get_full_path_or_raise("plato_keys", name)).absolute()
+    elif directory := _plato_keys_dir():
+        candidate = (directory / name).resolve()
+        if candidate.is_file() and candidate.is_relative_to(directory.resolve()):
+            return candidate
+    if name in folder_paths.get_filename_list("text_encoders"):
+        return Path(folder_paths.get_full_path_or_raise("text_encoders", name)).absolute()
+    raise ValueError("Select a Plato Key .safetensors file from ComfyUI's plato_keys or text_encoders directory.")
+
+
 def h3_geometry(latent):
     data = latent.get("samples")
     if getattr(data, "is_nested", False):
@@ -346,7 +391,8 @@ def run_worker(directory, runtime, job, plan, report, preview_method="auto",
                         phase = event["phase"]
                         captured = False
                         if phase == "step":
-                            event.update(step_location(event["index"], event["total"], plan))
+                            event.update(step_location(event["index"], event["total"], plan,
+                                                       sampler=job.get("sampler", "euler")))
                             bar.update_absolute(event["index"] + 1, event["total"])
                             captured = event.pop("preview", False)
                         elif phase == "sample":

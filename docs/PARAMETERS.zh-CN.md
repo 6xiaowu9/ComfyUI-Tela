@@ -20,7 +20,7 @@
 | Output Soundtrack | 可选固定输出音轨，按视频时长裁切或补静音。它不参与参考模式判定。 |
 | Audio Mode | 默认 `generate`。选择 `none` 跳过引擎音频及音频参考，没有 Output Soundtrack 时返回无音轨画面。选择 `forced` 时，用一条参考音频或一个启用了音轨的参考视频作为固定音频条件。 |
 | Seed | 默认 `1`，自带生成后控制（`fixed` / `increment` / `decrement` / `randomize`）；接入外部 INT 后两者自动置灰禁用。 |
-| Sampler | 在内置下拉框中选择九种 Tela 采样器之一，默认 `euler`。旧工作流的 Legacy Sampler 连线优先。 |
+| Sampler | 在内置下拉框中选择十种 Tela 采样器之一，默认 `euler`。旧工作流的 Legacy Sampler 连线优先。 |
 | Steps、Custom Sigmas | 默认 25 步。接入 SIGMAS 后步数自动按自定义 sigma 读取并置灰，序列须严格递减至零。 |
 | Scheduler | 默认 `tela`，也可选择 ComfyUI 的 `simple`、`normal`、`sgm_uniform`、`karras` 或 `exponential`。接入 Custom Sigmas 时使用外部序列。 |
 | Video Shift、Audio Shift、Attention | 双时钟 Shift 默认分别为 12 和 3。Attention 选择 `auto`、`dense` 或 `spark`。 |
@@ -28,6 +28,9 @@
 | VRAM Budget (GB) | 默认 `0`，使用扣除内置 512 MiB 预留后的可用显存。正值为本次采样的显存上限。API 字段为 `vram_limit_gb`。 |
 | RAM Budget (GB) | 默认 `0`，沿用 Tela 的预算，包括 `TELA_RAM_BUDGET`。正值传给引擎的 `ram-budget`，需 Tela 0.5.9+。用机器本地环境变量 `TELA_SPILL_DIR` 指定权重溢写目录。 |
 | Use Reference Video Audio | 是否使用参考视频自带音轨，默认关闭（`false`）。 |
+| SwiGLU Quant | 高级选项（需 Tela 0.5.19+）。默认开启（`true`），启用量化 DiT MLP 的融合 SwiGLU 激活量化；关闭（`false`）可在 INT8 模型上获得更细腻的皮肤与胶片颗粒纹理。 |
+| Audio Lock Window | 高级选项（需 Tela 0.5.19+）。仅在 `Audio Mode = forced` 时生效，填写 `START-END` 时间区间（需带 `s` 或 `ms` 单位，如 `0.4s-2.8s` 或 `400ms-2800ms`），只锁定 `[start, end)` 片段并在区间外重新生成环境音与音效。 |
+| Plato Key | 高级选项（需 Tela 0.5.19+）。可选 Plato Key 投影 `.safetensors` 文件（自动扫描 `models/plato_keys` 与 `models/text_encoders`），用于搭配更轻量的 Qwen3-VL 2B/4B/8B 文本编码器。 |
 
 参考模式按实际输入判断并显示在采样器上。输出依次是 Video Latent、Audio、Images 和 Live Preview。**Inspect Model** 检查 `.comfy_quant`，**Repair copy** 生成 `.tela-fixed.safetensors` 副本，**Repair in place** 会在覆盖前要求确认。
 
@@ -40,6 +43,7 @@
 | `euler` | 用 Euler 一阶方法更新 latent。可作为基础 H3 模型的起点。 |
 | `lcm` | 使用 Latent Consistency 采样，适合匹配的少步蒸馏模型。 |
 | `piflow` | 使用 PiFlow 更新规则，用于匹配的 pi-H3 模型。 |
+| `res_2s` | 二阶段指数龙格库塔（RES4LYF）无历史采样器（需 Tela 0.5.19+），支持所有窗口融合模式。 |
 | `euler_ancestral` | 随机 ancestral Euler，支持所有窗口融合模式。 |
 | `res_multistep`、`dpmpp_2m`、`dpmpp_2m_sde`、`dpmpp_3m_sde`、`er_sde` | 有历史状态的多步采样器，只允许单窗或多窗 `pin`。 |
 
@@ -52,7 +56,7 @@
 | `karras` | 在 sigma 范围内使用 Karras 曲线分配步数。 |
 | `exponential` | 在对数 sigma 范围内均匀取样。 |
 
-节点传入 `shift=视频值/音频值`，默认 `12/3`。**Scheduler = tela** 时由引擎生成视频 sigma 序列。接入 **Custom Sigmas** 时，视频按外部序列采样，Audio Shift 仍影响音频 sigma 映射。序列必须在 `[0, 1]` 内严格递减并以 `0` 结尾。实际采样步数等于序列长度减一。 [Tela CLI](https://github.com/sfumato-ai/tela/blob/v0.5.16/docs/cli.md#core-flags)
+节点传入 `shift=视频值/音频值`，默认 `12/3`。**Scheduler = tela** 时由引擎生成视频 sigma 序列。接入 **Custom Sigmas** 时，视频按外部序列采样，Audio Shift 仍影响音频 sigma 映射。序列必须在 `[0, 1]` 内严格递减并以 `0` 结尾。实际采样步数等于序列长度减一。 [Tela CLI](https://github.com/sfumato-ai/tela/blob/v0.5.19/docs/cli.md#core-flags)
 
 ### Attention 与参考选择
 
@@ -128,7 +132,7 @@
 
 ## Tela Engine Manager
 
-用 **Check Engine** 查看状态，用 **Auto Install** 安装官方版本。服务端管理员可通过 `TELA_EXECUTABLE` 配置手动安装。已有的 `.runtime/config.json` 路径仍会读取，失效时继续查找已安装版本及系统 PATH。仅在受信部署中设置 `TELA_ALLOW_ENGINE_UPLOAD=1` 启用上传，上传包必须匹配当前平台官方包的 SHA-256。
+用 **Check Engine** 查看状态，用 **Auto Install** 安装官方版本，或在已安装旧版本时点击 **Update to 0.5.19** 一键升级。自动安装会在 CUDA 13.0+ 驱动上优先选择 `cu134`，否则回退 `cu128`（可通过 `TELA_CUDA=cu134|cu128` 覆盖）。服务端管理员可通过 `TELA_EXECUTABLE` 配置手动安装。已有的 `.runtime/config.json` 路径仍会读取，失效时继续查找已安装版本及系统 PATH。仅在受信部署中设置 `TELA_ALLOW_ENGINE_UPLOAD=1` 启用上传，上传包必须匹配当前平台官方 `cu128` 或 `cu134` 包的 SHA-256。
 
 ## Tela Model Inspector
 

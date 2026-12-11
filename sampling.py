@@ -15,7 +15,8 @@ MAX_WINDOW_FRAMES = 3600
 MAX_INPUT_FRAMES = MAX_WINDOW_FRAMES + (5 - MAX_WINDOW_FRAMES) % 17
 MIN_WINDOW_FRAMES = 39
 HISTORY_SAMPLERS = ("res_multistep", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde", "er_sde")
-SAMPLERS = ("euler", "lcm", "piflow", "euler_ancestral") + HISTORY_SAMPLERS
+TWO_STAGE_SAMPLERS = ("res_2s",)
+SAMPLERS = ("euler", "lcm", "piflow", "res_2s", "euler_ancestral") + HISTORY_SAMPLERS
 
 
 def ordered(inputs):
@@ -56,6 +57,48 @@ def gb_to_mib(value):
 def clamp_vram(total, limit, reserve):
     reserve = min(total, reserve)
     return min(limit, max(0, total - reserve)), reserve
+
+
+def _parse_time_ms(token):
+    text = token.strip().lower()
+    if text.endswith("ms"):
+        digits = text[:-2]
+        if not digits or not re.fullmatch(r"[0-9]+", digits):
+            raise ValueError("Audio Lock Window must use START-END with explicit 's' or 'ms' units (e.g. 0.4s-2.8s or 400ms-2800ms).")
+        ms = int(digits)
+    elif text.endswith("s"):
+        num = text[:-1]
+        if not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", num):
+            raise ValueError("Audio Lock Window must use START-END with explicit 's' or 'ms' units (e.g. 0.4s-2.8s or 400ms-2800ms).")
+        sec = float(num)
+        if not math.isfinite(sec) or sec < 0:
+            raise ValueError("Audio Lock Window times must be finite and nonnegative.")
+        ms = math.floor(sec * 1000.0 + 0.5)
+    else:
+        raise ValueError("Audio Lock Window must use START-END with explicit 's' or 'ms' units (e.g. 0.4s-2.8s or 400ms-2800ms).")
+    if ms < 0 or ms > 0x7FFFFFFF:
+        raise ValueError("Audio Lock Window timestamp is out of range.")
+    return ms
+
+
+def parse_audio_lock_window(value, *, duration_ms=None):
+    if value is None:
+        return None
+    if not isinstance(value, str) or "\x00" in value:
+        raise ValueError("Audio Lock Window must be a string without NUL bytes.")
+    trimmed = value.strip()
+    if not trimmed:
+        return None
+    parts = trimmed.split("-")
+    if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+        raise ValueError("Audio Lock Window must use START-END with explicit 's' or 'ms' units (e.g. 0.4s-2.8s or 400ms-2800ms).")
+    start_ms = _parse_time_ms(parts[0])
+    end_ms = _parse_time_ms(parts[1])
+    if end_ms <= start_ms:
+        raise ValueError("Audio Lock Window requires 0 <= START < END.")
+    if duration_ms is not None and start_ms >= duration_ms:
+        raise ValueError(f"Audio Lock Window start ({start_ms} ms) is at or past output duration ({math.floor(duration_ms)} ms).")
+    return f"{parts[0].strip().lower()}-{parts[1].strip().lower()}"
 
 
 def sampler_name(value):
@@ -492,12 +535,29 @@ def plan_windows(work, prompt_count, resources, *, policy="auto", manual_frames=
     raise ValueError(f"Insufficient estimated CUDA VRAM{context}: {gpu} MiB needed and {vram} MiB available under the cap. Lower the resolution or adjust the window or cap.")
 
 
-def step_location(unit, total, plan):
+def step_location(unit, total, plan, *, sampler="euler"):
     """The callback's units flatten window/step; joint calls cover all windows."""
     count = len(plan.windows)
+    two_stage = sampler in TWO_STAGE_SAMPLERS
     if count == 1 or total % count:
+        if two_stage:
+            return {"step": unit // 2 + 1, "steps": (total + 1) // 2}
         return {"step": unit + 1, "steps": total}
     base = total // count
+    if two_stage:
+        steps = (base + 1) // 2
+        if plan.blend == "pin":
+            seq_steps, seq_evals = steps, base
+        elif plan.blend == "warmup":
+            seq_steps = steps if steps <= 1 else steps - max(1, steps // 3)
+            seq_evals = 1 if steps <= 1 else 2 * seq_steps
+        else:
+            seq_steps, seq_evals = 0, 0
+        if unit < seq_evals * count:
+            return {"step": (unit % seq_evals) // 2 + 1, "steps": steps,
+                    "window": unit // seq_evals + 1, "windows": count}
+        joint_eval = (unit - seq_evals * count) // count
+        return {"step": seq_steps + joint_eval // 2 + 1, "steps": steps, "joint": True, "windows": count}
     warmup = base if plan.blend == "pin" else 0
     if plan.blend == "warmup":
         warmup = base if base <= 1 else base - max(1, base // 3)

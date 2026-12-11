@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 import zipfile
 
 
-VERSION = "0.5.16"
+VERSION = "0.5.19"
 ABI = 5
 MIN_PATCH = 5
 ROOT = Path(__file__).resolve().parent
@@ -26,8 +26,12 @@ WORKER = ROOT / "native_worker.py"
 INSTALL_DIR = ROOT / ".runtime"
 CONFIG_PATH = INSTALL_DIR / "config.json"
 RELEASES = {
-    "linux": ("tela-linux-x86_64-cu128.tar.gz", "62601135c3b524a55c7de5b681bd6a65c8d3baab1fba890511d2ad4dbdf20642"),
-    "win32": ("tela-windows-x86_64-cu128.zip", "01e45e937398279dba9a74aaf6c47770a3808f67424fb94983ebd5b68ed7ac5e"),
+    "linux": ("tela-linux-x86_64-cu128.tar.gz", "7fd1f117f3f619058e6d86b8c389a71c56271dc58f3aa4a9870f97fe5a597e65"),
+    "win32": ("tela-windows-x86_64-cu128.zip", "2620c9c69f18b633b248833857f22a7d0c571acc4429e194a728ef8bfcaa9ae4"),
+}
+RELEASES_CU134 = {
+    "linux": ("tela-linux-x86_64-cu134.tar.gz", "2e72f61a57230565c54923938dc28164eaba75fcbe899dc6e162feb59e5194db"),
+    "win32": ("tela-windows-x86_64-cu134.zip", "1c328d872eb660052d00bacc461a8aa99a33a66af8dccd65aa86fc667d748f50"),
 }
 _DOWNLOAD_LOCK = Lock()
 _status = {"phase": "idle"}
@@ -58,6 +62,50 @@ def _exe_name():
 def _platform():
     if sys.platform not in RELEASES or platform.machine().lower() not in ("amd64", "x86_64", "x64"):
         raise RuntimeError("Official Tela auto-install requires Windows or Linux x86_64 with an NVIDIA CUDA GPU.")
+
+
+def _cuda_variant():
+    override = os.environ.get("TELA_CUDA", "").strip().lower()
+    if override:
+        if override not in ("cu128", "cu134"):
+            raise ValueError("Invalid TELA_CUDA value. Choose cu128 or cu134.")
+        return override
+    try:
+        result = subprocess.run(
+            ["nvidia-smi"], capture_output=True, encoding="utf-8", errors="replace",
+            stdin=subprocess.DEVNULL, timeout=5,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        if result.returncode == 0:
+            match = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", result.stdout)
+            if match and int(match[1]) >= 13:
+                return "cu134"
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "cu128"
+
+
+def _release_asset(platform_name=None, variant=None):
+    plat = sys.platform if platform_name is None else platform_name
+    selected = _cuda_variant() if variant is None else variant
+    table = RELEASES_CU134 if selected == "cu134" else RELEASES
+    return table[plat]
+
+
+def _accepted_checksums(platform_name=None):
+    plat = sys.platform if platform_name is None else platform_name
+    checksums = {RELEASES[plat][1]}
+    if plat in RELEASES_CU134:
+        checksums.add(RELEASES_CU134[plat][1])
+    return checksums
+
+
+def update_available(version):
+    current = _supported_patch(version)
+    target = _supported_patch(VERSION)
+    if current is None or target is None or current >= target:
+        return False
+    return not os.environ.get("TELA_EXECUTABLE") and not get_custom_executable()
 
 
 def _run(runtime, command, timeout=30):
@@ -159,9 +207,9 @@ def install_archive(archive_path):
     if not archive.is_file():
         raise RuntimeMissing(f"Tela archive not found: {archive}")
     _platform()
-    _, checksum = RELEASES[sys.platform]
+    checksums = _accepted_checksums()
     with archive.open("rb") as source:
-        if hashlib.file_digest(source, "sha256").hexdigest() != checksum:
+        if hashlib.file_digest(source, "sha256").hexdigest() not in checksums:
             raise ValueError(f"Upload the official Tela {VERSION} archive for this server platform.")
     INSTALL_DIR.mkdir(parents=True, exist_ok=True)
     with _DOWNLOAD_LOCK, tempfile.TemporaryDirectory(prefix=".install-", dir=INSTALL_DIR) as temp:
@@ -251,7 +299,8 @@ def doctor(runtime, device):
     return {"version": runtime.version, "abi": ABI, "gpu": gpu.get("name", "NVIDIA CUDA"),
             "device": device, "vram_mib": vram, "vram_total_mib": total, "ram_mib": ram,
             "executable": str(runtime.executable), "custom_path": get_custom_executable(),
-            "install_dir": str(INSTALL_DIR),
+            "install_dir": str(INSTALL_DIR), "target_version": VERSION,
+            "update_available": update_available(runtime.version),
             "has_image_tools": all(data.get("media", {}).get(tool) for tool in ("ffmpeg", "ffprobe"))}
 
 
@@ -300,16 +349,21 @@ def _extract(archive, dest):
                     shutil.copyfileobj(data, output, length=1024 * 1024)
 
 
-def ensure(device, report=lambda _event: None):
+def ensure(device, report=lambda _event: None, *, upgrade=False):
+    if upgrade and os.environ.get("TELA_EXECUTABLE"):
+        raise RuntimeError("Cannot auto-update while TELA_EXECUTABLE is set.")
     try:
         runtime = discover()
     except RuntimeMissing:
         if os.environ.get("TELA_AUTO_DOWNLOAD", "1") == "0":
             raise RuntimeError("Tela is missing and automatic downloads are disabled. Set TELA_EXECUTABLE to an official Tela installation.")
     else:
-        diagnostics = doctor(runtime, device)
-        _publish(report, "ready", **diagnostics)
-        return runtime, diagnostics
+        if not upgrade or not update_available(runtime.version):
+            diagnostics = doctor(runtime, device)
+            _publish(report, "ready", **diagnostics)
+            return runtime, diagnostics
+        if os.environ.get("TELA_AUTO_DOWNLOAD", "1") == "0":
+            raise RuntimeError("Automatic downloads are disabled. Update Tela manually or unset TELA_AUTO_DOWNLOAD.")
 
     while not _DOWNLOAD_LOCK.acquire(timeout=0.25):
         report(install_status())
@@ -317,6 +371,8 @@ def ensure(device, report=lambda _event: None):
         try:
             runtime = discover()
         except RuntimeMissing:
+            return _install(device, report)
+        if upgrade and update_available(runtime.version):
             return _install(device, report)
         diagnostics = doctor(runtime, device)
         _publish(report, "ready", **diagnostics)
@@ -326,7 +382,8 @@ def ensure(device, report=lambda _event: None):
 
 
 def _install(device, report):
-    asset, checksum = RELEASES[sys.platform]
+    _platform()
+    asset, checksum = _release_asset()
     try:
         INSTALL_DIR.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".install-", dir=INSTALL_DIR) as temp:
