@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 import zipfile
 
 
-VERSION = "0.5.19"
+VERSION = "0.5.20"
 ABI = 5
 MIN_PATCH = 5
 ROOT = Path(__file__).resolve().parent
@@ -26,12 +26,12 @@ WORKER = ROOT / "native_worker.py"
 INSTALL_DIR = ROOT / ".runtime"
 CONFIG_PATH = INSTALL_DIR / "config.json"
 RELEASES = {
-    "linux": ("tela-linux-x86_64-cu128.tar.gz", "7fd1f117f3f619058e6d86b8c389a71c56271dc58f3aa4a9870f97fe5a597e65"),
-    "win32": ("tela-windows-x86_64-cu128.zip", "2620c9c69f18b633b248833857f22a7d0c571acc4429e194a728ef8bfcaa9ae4"),
+    "linux": ("tela-linux-x86_64-cu128.tar.gz", "dab5251d125615d40a5582885b649e90bce7a2dab7bdd65ddb8ecf45065046ca"),
+    "win32": ("tela-windows-x86_64-cu128.zip", "5d75428e4c04ff92f2f535a30825bc18baa607284d01f0b460bff7813f8e86f9"),
 }
 RELEASES_CU134 = {
-    "linux": ("tela-linux-x86_64-cu134.tar.gz", "2e72f61a57230565c54923938dc28164eaba75fcbe899dc6e162feb59e5194db"),
-    "win32": ("tela-windows-x86_64-cu134.zip", "1c328d872eb660052d00bacc461a8aa99a33a66af8dccd65aa86fc667d748f50"),
+    "linux": ("tela-linux-x86_64-cu134.tar.gz", "6373b491c480e939c54376e5869a8ffdaf061dbabad8d6c7c039af7defee96ee"),
+    "win32": ("tela-windows-x86_64-cu134.zip", "51f6dfc75a0fed0338b61370accd031f584ac8974571079fe7e7d9a59490e8fc"),
 }
 _DOWNLOAD_LOCK = Lock()
 _status = {"phase": "idle"}
@@ -163,12 +163,13 @@ def _check(executable):
     if not executable.is_file():
         raise RuntimeMissing(f"Tela executable not found: {executable}")
     root = _root(executable)
-    libraries = (executable.with_name("h3.dll"),) if sys.platform == "win32" else (
+    libraries = (executable.with_name("tela.dll"), executable.with_name("h3.dll")) if sys.platform == "win32" else (
+        root / "lib" / "libtela.so", executable.with_name("libtela.so"),
         root / "lib" / "libh3.so", executable.with_name("libh3.so"),
     )
     library = next((path for path in libraries if path.is_file()), None)
     if library is None:
-        raise RuntimeMissing(f"Tela H3 library not found next to {executable}.")
+        raise RuntimeMissing(f"Tela shared library not found next to {executable}.")
     return _validate(executable, library, _signature(executable), _signature(library),
                      os.environ.get("LD_LIBRARY_PATH", "") + os.environ.get("PATH", ""))
 

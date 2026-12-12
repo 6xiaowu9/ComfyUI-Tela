@@ -1,3 +1,4 @@
+import ctypes as c
 import hashlib
 import io
 from pathlib import Path
@@ -249,6 +250,35 @@ class SamplingTests(unittest.TestCase):
             {"step": 6, "steps": 6, "joint": True, "windows": 2},
         )
 
+    def test_dials_and_controlnet_validation(self):
+        dials = sampling.parse_dials('[{"on": true, "dial": "cinematic.safetensors", "strength": 1.25, "hold": true}, {"on": false, "dial": "b.safetensors", "strength": -0.5}]')
+        self.assertEqual(dials, [
+            {"on": True, "dial": "cinematic.safetensors", "strength": 1.25, "hold": True},
+            {"on": False, "dial": "b.safetensors", "strength": -0.5, "hold": False},
+        ])
+        with self.assertRaisesRegex(ValueError, "Dial strength"):
+            sampling.parse_dials([{"dial": "a.safetensors", "strength": float("nan")}])
+        sampling.validate_controlnet(1.5, 0.0, 0.75)
+        sampling.validate_controlnet(0.0, 0.5, 0.5)
+        for args in ((-0.1, 0.0, 1.0), (1.0, 0.8, 0.5), (1.0, -0.1, 0.5), (1.0, 0.0, 1.1)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                sampling.validate_controlnet(*args)
+
+    def test_prompt_only_refs_resolution(self):
+        pictures = [("p1", "角色", None), ("p2", "背景", None), ("p3", "锚点", None)]
+        videos = [("v1", "动作", None)]
+        manifest = sampling.reference_manifest(pictures, videos) + [{"tag": "<Audio 1>", "name": "人声", "window": None}]
+        manifest[2]["required"] = True
+        self.assertEqual(sampling.resolve_prompt_only_refs("", manifest, 3, 1), (None, set(), set()))
+        opt, sheets, guides = sampling.resolve_prompt_only_refs("@{角色}, <Video 1>", manifest, 3, 1)
+        self.assertEqual((opt, sheets, guides), ("s0,g0", {0}, {0}))
+        mapping = {"<Picture 2>": "<Picture 1>", "<Video 1>": "<Video 1>"}
+        opt, sheets, guides = sampling.resolve_prompt_only_refs("背景, 角色, g0", manifest, 1, 1, mapping=mapping)
+        self.assertEqual((opt, sheets, guides), ("s0,g0", {0}, {0}))
+        for bad in ("<Audio 1>", "人声", "锚点", "s5", "g2", "不存在"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                sampling.resolve_prompt_only_refs(bad, manifest, 3, 1, pinned_tags={"<Picture 3>"})
+
     def test_exact_window_count_disables_autosplitting_and_checks_manual_geometry(self):
         work = sampling.Workload(960, 544, 158)
         ample = (24000, 32000)
@@ -374,7 +404,7 @@ class RuntimeTests(unittest.TestCase):
             tokenizer.mkdir(parents=True)
             for filename in ("vocab.json", "merges.txt"):
                 (tokenizer / filename).touch()
-            for version in ("0.5.5", "0.5.6", "0.5.7", "0.5.12", "0.5.16", "0.5.19"):
+            for version in ("0.5.5", "0.5.6", "0.5.7", "0.5.12", "0.5.16", "0.5.19", "0.5.20"):
                 with self.subTest(version=version):
                     cli = CompletedProcess([], 0, f"sfumato tela {version} (abi v5)\n", "")
                     native = CompletedProcess([], 0, "5\n", "")
@@ -443,6 +473,7 @@ class RuntimeTests(unittest.TestCase):
         with patch.dict(runtime.os.environ, {"TELA_EXECUTABLE": ""}), \
              patch.object(runtime, "get_custom_executable", return_value=""):
             self.assertTrue(runtime.update_available("0.5.16"))
+            self.assertTrue(runtime.update_available("0.5.19"))
             self.assertFalse(runtime.update_available(runtime.VERSION))
         with patch.dict(runtime.os.environ, {"TELA_EXECUTABLE": "/custom/tela"}):
             self.assertFalse(runtime.update_available("0.5.16"))
@@ -459,6 +490,61 @@ class RuntimeTests(unittest.TestCase):
             install.assert_not_called()
             self.assertEqual(runtime.ensure(0, upgrade=True)[0], new)
             install.assert_called_once()
+
+    def test_check_discovers_libtela_and_falls_back_to_libh3(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            exe = root / "bin" / "tela"
+            exe.parent.mkdir(parents=True)
+            exe.touch()
+            lib_dir = root / "lib"
+            lib_dir.mkdir()
+            libh3 = lib_dir / "libh3.so"
+            libh3.touch()
+            with patch.object(runtime.sys, "platform", "linux"), \
+                 patch.object(runtime, "_validate", side_effect=lambda e, l, *_: l):
+                self.assertEqual(runtime._check(exe), libh3.resolve())
+                libtela = lib_dir / "libtela.so"
+                libtela.touch()
+                self.assertEqual(runtime._check(exe), libtela.resolve())
+
+
+class NativeWorkerTests(unittest.TestCase):
+    def _mock_lib(self, prefix):
+        class Fn:
+            def __init__(self, value=None):
+                self.value = value
+                self.argtypes = None
+                self.restype = None
+            def __call__(self, *args):
+                return self.value
+
+        class Lib:
+            pass
+
+        lib = Lib()
+        setattr(lib, f"{prefix}_abi_version", Fn(5))
+        for name, struct_cls in (
+            ("inputs", native_worker.Inputs), ("outputs", native_worker.Outputs),
+            ("picture", native_worker.Picture), ("video", native_worker.Video),
+            ("audio_ref", native_worker.AudioRef), ("output_spec", native_worker.OutputSpec),
+            ("progress_event", native_worker.Progress),
+        ):
+            setattr(lib, f"{prefix}_{name}_bytes", Fn(c.sizeof(struct_cls)))
+        for name in ("open_ex", "get_output_spec", "render", "set_progress", "error", "close"):
+            setattr(lib, f"{prefix}_{name}", Fn())
+        return lib
+
+    def test_dual_prefix_abi_binding_and_utf8_option_encoding(self):
+        abi_new, api_new = native_worker.bind_api(self._mock_lib("tela"))
+        self.assertEqual((abi_new, api_new.prefix, api_new.utf8_paths), (5, "tela", True))
+        abi_old, api_old = native_worker.bind_api(self._mock_lib("h3"))
+        self.assertEqual((abi_old, api_old.prefix, api_old.utf8_paths), (5, "h3", False))
+        with self.assertRaisesRegex(RuntimeError, "tela_abi_version"):
+            native_worker.bind_api(object())
+        with patch.object(native_worker.os, "name", "nt"):
+            encoded = native_worker._native_option("checkpoint=C:\\模型\\h3.safetensors", utf8_paths=True)
+            self.assertEqual(encoded, "checkpoint=C:\\模型\\h3.safetensors".encode("utf-8"))
 
 
 if __name__ == "__main__":

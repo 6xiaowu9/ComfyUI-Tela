@@ -48,6 +48,107 @@ def parse_loras(raw):
     return entries
 
 
+def parse_dials(raw):
+    if not raw:
+        return []
+    data = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(data, list):
+        raise ValueError("Dial configuration must be a JSON list.")
+    entries = []
+    for item in data:
+        if not isinstance(item, dict):
+            raise ValueError("Each Dial entry must be an object.")
+        name = item.get("dial")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        strength = float(item.get("strength", 1.0))
+        if not math.isfinite(strength):
+            raise ValueError(f"Invalid Dial strength for {name}.")
+        entries.append({
+            "on": bool(item.get("on", True)),
+            "dial": name.strip(),
+            "strength": strength,
+            "hold": bool(item.get("hold", False)),
+        })
+    return entries
+
+
+def validate_controlnet(strength, start, end):
+    if not (isinstance(strength, (int, float)) and math.isfinite(strength) and strength >= 0):
+        raise ValueError("ControlNet strength must be finite and nonnegative.")
+    if not (isinstance(start, (int, float)) and isinstance(end, (int, float))
+            and math.isfinite(start) and math.isfinite(end) and 0 <= start <= end <= 1):
+        raise ValueError("ControlNet start and end must satisfy 0 <= start <= end <= 1.")
+
+
+def resolve_prompt_only_refs(value, manifest, picture_count, guide_count, *, mapping=None, pinned_tags=()):
+    if value is None:
+        return None, set(), set()
+    if not isinstance(value, str) or "\x00" in value:
+        raise ValueError("Prompt-Only Refs must be a string without NUL bytes.")
+    trimmed = value.strip()
+    if not trimmed:
+        return None, set(), set()
+    by_tag = {item["tag"]: item for item in manifest}
+    by_name = {}
+    for item in manifest:
+        if item.get("name"):
+            by_name.setdefault(item["name"], []).append(item)
+    pinned = set(pinned_tags or ())
+    sheets, guides = set(), set()
+    for raw_token in trimmed.split(","):
+        token = raw_token.strip()
+        if not token:
+            continue
+        alias_match = REFERENCE_ALIAS.fullmatch(token)
+        if alias_match:
+            token = (alias_match[1] or alias_match[2]).strip()
+        slot_match = re.fullmatch(r"([sSgG])([0-9]+)", token)
+        if slot_match:
+            kind, idx = slot_match[1].lower(), int(slot_match[2])
+            if kind == "s":
+                if idx >= picture_count:
+                    raise ValueError(f"Prompt-Only Refs entry {token!r} is out of range for {picture_count} submitted image(s).")
+                if f"<Picture {idx + 1}>" in pinned:
+                    raise ValueError(f"Prompt-Only Refs cannot include pinned image slot {token!r}.")
+                sheets.add(idx)
+            else:
+                if idx >= guide_count:
+                    raise ValueError(f"Prompt-Only Refs entry {token!r} is out of range for {guide_count} submitted video(s).")
+                guides.add(idx)
+            continue
+        item = by_tag.get(token)
+        if item is None:
+            matches = by_name.get(token, [])
+            if len(matches) > 1:
+                raise ValueError(f"Prompt-Only Refs name {token!r} is ambiguous. Use its <Picture N>/<Video N> tag or sN/gN slot.")
+            item = matches[0] if matches else None
+        if item is None:
+            raise ValueError(f"Prompt-Only Refs entry {token!r} does not match a connected reference.")
+        tag = item["tag"]
+        if tag.startswith("<Audio "):
+            raise ValueError(f"Prompt-Only Refs does not apply to audio reference {token!r}.")
+        if item.get("anchor") or item.get("required") or tag in pinned:
+            raise ValueError(f"Prompt-Only Refs cannot include first/last frame or pinned image {token!r}.")
+        submitted = mapping.get(tag) if mapping is not None else tag
+        if submitted is None:
+            continue
+        sub_match = REFERENCE_TAG.fullmatch(submitted)
+        if not sub_match:
+            continue
+        idx = int(sub_match[2]) - 1
+        if sub_match[1] == "Picture":
+            if submitted in pinned:
+                raise ValueError(f"Prompt-Only Refs cannot include pinned image {token!r}.")
+            if 0 <= idx < picture_count:
+                sheets.add(idx)
+        elif sub_match[1] == "Video":
+            if 0 <= idx < guide_count:
+                guides.add(idx)
+    parts = [*(f"s{i}" for i in sorted(sheets)), *(f"g{i}" for i in sorted(guides))]
+    return (",".join(parts) if parts else None), sheets, guides
+
+
 def gb_to_mib(value):
     if not math.isfinite(value) or not 0 <= value <= 1024:
         raise ValueError("Memory settings must be between 0 and 1024 GB.")

@@ -31,6 +31,10 @@
 | SwiGLU Quant | Advanced (Tela 0.5.19+). Defaults to `true` for fused SwiGLU activation quantization in the quantized DiT MLP. Disable (`false`) for finer skin and grain texture on INT8 checkpoints. |
 | Audio Lock Window | Advanced (Tela 0.5.19+). Partial dialogue lock interval in `forced` Audio Mode, e.g. `0.4s-2.8s` or `400ms-2800ms`. Locks only `[start, end)` from the forced audio track while regenerating ambience/SFX outside the window. |
 | Plato Key | Advanced (Tela 0.5.19+). Optional Plato Key projection `.safetensors` from `models/plato_keys` or `models/text_encoders` to pair smaller Qwen3-VL 2B/4B/8B text encoders with H3 DiT checkpoints. |
+| Dials | Optional (Tela 0.5.20+). Connect **Tela Dial Loader** to apply training-free steering vectors (`--dial`). |
+| ControlNet | Optional (Tela 0.5.20+, single window). Connect **Tela ControlNet** for depth, pose, or Canny structure control (`--controlnet` / `--control`). |
+| Spark Reblock Reuse | Advanced (Tela 0.5.20+). Defaults to `true` to reuse the previous sparse step's block ordering under Spark attention. Disable (`false`) on few-step distilled runs to recompute each sparse step. |
+| Prompt-Only Refs | Advanced (Tela 0.5.20+). Comma-separated image/video references (e.g. `全局图像 1`, `<Video 1>`, or `s0,g0`) sent only to the prompt encoder, skipping Video VAE encoding and DiT reference tokens. Cannot be used on audio refs or pinned/first/last frames. |
 
 The reference mode is inferred from the inputs, then displayed on the sampler. The sampler outputs Video Latent, Audio, Images, and Live Preview, in that order. **Inspect Model** checks `.comfy_quant`. **Repair copy** writes a `.tela-fixed.safetensors` file. **Repair in place** asks for confirmation before overwriting.
 
@@ -56,7 +60,7 @@ The **Sampler** decides how each step updates the latent. The **Scheduler** sets
 | `karras` | Distributes steps across the sigma range using a Karras curve. |
 | `exponential` | Samples the log-sigma range at evenly spaced intervals. |
 
-The node sends `shift=video_value/audio_value`, which defaults to `12/3`. With **Scheduler = tela**, Tela builds the video sigma schedule. **Custom Sigmas** overrides the video schedule. Audio Shift still controls the video-to-audio sigma mapping. The custom values must decrease strictly within `[0, 1]` and end at `0`. The step count is the sequence length minus one. [Tela CLI](https://github.com/sfumato-ai/tela/blob/v0.5.19/docs/cli.md#core-flags)
+The node sends `shift=video_value/audio_value`, which defaults to `12/3`. With **Scheduler = tela**, Tela builds the video sigma schedule. **Custom Sigmas** overrides the video schedule. Audio Shift still controls the video-to-audio sigma mapping. The custom values must decrease strictly within `[0, 1]` and end at `0`. The step count is the sequence length minus one. [Tela CLI](https://github.com/sfumato-ai/tela/blob/v0.5.20/docs/cli.md#core-flags)
 
 ### Attention and Reference Selection
 
@@ -122,6 +126,14 @@ Limits apply after selection. Tela accepts up to 16 reference videos and 16 inde
 
 Stacks multiple LoRAs and connects to the sampler's **LoRAs** input (or chains via **Previous LoRAs**). Supports `Toggle All`, per-row enable switches, searchable `.safetensors` picker from `models/loras`, per-row `branch` / `merge` mode toggle (defaults to `branch`, recommended for INT8/INT4 checkpoints), strength stepping (`◀ value ▶` or direct numeric edit), and drag-and-drop reordering via the `⋮⋮` handle. Enabled LoRAs are passed in order as `lora=<path>:<strength>[:branch]`.
 
+## Tela Dial Loader
+
+Stacks training-free steering vectors (Tela 0.5.20+) and connects to the sampler's **Dials** input (or chains via **Previous Dials**). Supports `Toggle All`, per-row switches, searchable `.safetensors` picker scanning `models/dials` and `models/loras/dials`, per-row `hold` / `free` toggle (`hold` orthogonalizes other dials against this vector), strength stepping, and drag-and-drop reordering. Enabled dials are passed as `dial=<path>:<strength>[:hold]`.
+
+## Tela ControlNet
+
+Configures MiniMax-H3 Fun ControlNet (v1/v2, Tela 0.5.20+) and connects to the sampler's **ControlNet** input. Select a pruned ControlNet `.safetensors` from `models/model_patches` or `models/controlnet`, connect a **Control Media** image or video (depth, pose, or Canny), and set **Strength**, **Start**, and **End** (`0 <= start <= end <= 1`). Requires a single sampling window, INT8/BF16 DiT weights, and `ffmpeg`/`ffprobe` on `PATH`.
+
 ## Tela Live Preview
 
 Connect the sampler's **Live Preview** output to this node. **Preview Frames** sets the maximum frames per captured step (1–120, default 16). Set it to 1 for a still of the first frame. TAEH3 takes evenly spaced frames from the decoded clip, and Latent2RGB takes them from the latent sequence. Either mode uses fewer frames when the source is shorter than the limit.
@@ -132,10 +144,10 @@ Sampling captures a snapshot at each step when preview latents are available. Wh
 
 ## Tela Engine Manager
 
-Use **Check Engine** to check the current engine, **Auto Install** to install the official release, or **Update to 0.5.19** to upgrade an older managed runtime. Automatic downloads select `cu134` on CUDA 13.0+ drivers and `cu128` otherwise (`TELA_CUDA=cu134|cu128` overrides this). An administrator can configure a manual installation on the server with `TELA_EXECUTABLE`. Existing paths in `.runtime/config.json` are still read, with fallback to installed versions and the system PATH when invalid. Set `TELA_ALLOW_ENGINE_UPLOAD=1` in trusted deployments to enable uploads of the SHA-256 verified official `cu128` or `cu134` package for the server platform.
+Use **Check Engine** to check the current engine, **Auto Install** to install the official release, or **Update to 0.5.20** to upgrade an older managed runtime. Automatic downloads select `cu134` on CUDA 13.0+ drivers and `cu128` otherwise (`TELA_CUDA=cu134|cu128` overrides this). An administrator can configure a manual installation on the server with `TELA_EXECUTABLE`. Existing paths in `.runtime/config.json` are still read, with fallback to installed versions and the system PATH when invalid. Set `TELA_ALLOW_ENGINE_UPLOAD=1` in trusted deployments to enable uploads of the SHA-256 verified official `cu128` or `cu134` package for the server platform.
 
 ## Tela Model Inspector
 
 Dedicated utility node for inspecting `.comfy_quant` metadata and checkpoint capability (`Hybrid`/`Ref2VA`/`FL2VA`/`T2VA`), with **Repair Copy** (`.tela-fixed.safetensors`) and **Repair In Place** actions.
 
-API node IDs are `ComfyTelaH3Sampler`, `ComfyTelaWindow`, `ComfyTelaLoraLoader`, `ComfyTelaPreview`, `ComfyTelaEngineManager`, and `ComfyTelaModelInspector`. Use ComfyUI's **Save (API Format)** to export the connected graph.
+API node IDs are `ComfyTelaH3Sampler`, `ComfyTelaWindow`, `ComfyTelaLoraLoader`, `ComfyTelaDialLoader`, `ComfyTelaControlNet`, `ComfyTelaPreview`, `ComfyTelaEngineManager`, and `ComfyTelaModelInspector`. Use ComfyUI's **Save (API Format)** to export the connected graph.

@@ -1,6 +1,6 @@
 [project]
 name = "comfyui-tela"
-version = "0.2.0"
+version = "0.3.0"
 description = "ComfyUI MiniMax H3 video & audio nodes backed by the official Tela engine."
 readme = "README.md"
 requires-python = ">=3.11"

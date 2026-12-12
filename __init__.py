@@ -1,6 +1,8 @@
 from comfy_api.latest import ComfyExtension
 
 from .node import (
+    TelaControlNet,
+    TelaDialLoader,
     TelaEngineManager,
     TelaH3Sampler,
     TelaLoraLoader,
@@ -19,7 +21,10 @@ class TelaExtension(ComfyExtension):
         register_routes()
 
     async def get_node_list(self):
-        return [TelaH3Sampler, TelaWindow, TelaLoraLoader, TelaPreview, TelaEngineManager, TelaModelInspector]
+        return [
+            TelaH3Sampler, TelaWindow, TelaLoraLoader, TelaDialLoader,
+            TelaControlNet, TelaPreview, TelaEngineManager, TelaModelInspector,
+        ]
 
 
 async def comfy_entrypoint():

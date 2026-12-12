@@ -46,49 +46,94 @@ def model_path(category, name):
     return Path(folder_paths.get_full_path_or_raise(category, name)).absolute()
 
 
-def _plato_keys_dir():
+def _models_subdir(*parts):
     models_dir = getattr(folder_paths, "models_dir", None)
     if not models_dir:
         return None
-    directory = Path(models_dir) / "plato_keys"
+    directory = Path(models_dir).joinpath(*parts)
     return directory if directory.is_dir() else None
 
 
-def plato_key_choices():
-    choices = []
-    seen = set()
-    if "plato_keys" in getattr(folder_paths, "folder_names_and_paths", {}):
-        for name in folder_paths.get_filename_list("plato_keys"):
-            if name.lower().endswith(".safetensors") and name not in seen:
-                choices.append(name)
-                seen.add(name)
-    elif directory := _plato_keys_dir():
-        for path in sorted(directory.rglob("*.safetensors")):
-            if path.is_file():
-                rel = path.relative_to(directory).as_posix()
-                if rel not in seen:
-                    choices.append(rel)
-                    seen.add(rel)
-    for name in folder_paths.get_filename_list("text_encoders"):
-        if name.lower().endswith(".safetensors") and name not in seen:
-            choices.append(name)
-            seen.add(name)
+def _scan_safetensors(sources):
+    choices, seen = [], set()
+    for source in sources:
+        if isinstance(source, str):
+            try:
+                names = folder_paths.get_filename_list(source)
+            except KeyError:
+                names = ()
+            for name in names:
+                if name.lower().endswith(".safetensors") and name not in seen:
+                    choices.append(name)
+                    seen.add(name)
+        else:
+            directory = _models_subdir(*source)
+            if directory:
+                for path in sorted(directory.rglob("*.safetensors")):
+                    if path.is_file():
+                        rel = path.relative_to(directory).as_posix()
+                        if rel not in seen:
+                            choices.append(rel)
+                            seen.add(rel)
     return choices
 
 
-def plato_key_path(name):
+def _resolve_safetensors(name, sources, label):
     if not isinstance(name, str) or not name.lower().endswith(".safetensors"):
-        raise ValueError("Select a Plato Key .safetensors file from ComfyUI's plato_keys or text_encoders directory.")
-    if "plato_keys" in getattr(folder_paths, "folder_names_and_paths", {}):
-        if name in folder_paths.get_filename_list("plato_keys"):
-            return Path(folder_paths.get_full_path_or_raise("plato_keys", name)).absolute()
-    elif directory := _plato_keys_dir():
-        candidate = (directory / name).resolve()
-        if candidate.is_file() and candidate.is_relative_to(directory.resolve()):
-            return candidate
-    if name in folder_paths.get_filename_list("text_encoders"):
-        return Path(folder_paths.get_full_path_or_raise("text_encoders", name)).absolute()
-    raise ValueError("Select a Plato Key .safetensors file from ComfyUI's plato_keys or text_encoders directory.")
+        raise ValueError(label)
+    for source in sources:
+        if isinstance(source, str):
+            try:
+                names = folder_paths.get_filename_list(source)
+            except KeyError:
+                names = ()
+            if name in names:
+                return Path(folder_paths.get_full_path_or_raise(source, name)).absolute()
+        else:
+            directory = _models_subdir(*source)
+            if directory:
+                candidate = (directory / name).resolve()
+                if candidate.is_file() and candidate.is_relative_to(directory.resolve()):
+                    return candidate
+    raise ValueError(label)
+
+
+_PLATO_KEY_SOURCES = ("plato_keys", ("plato_keys",), "text_encoders")
+_DIAL_SOURCES = ("dials", ("dials",), ("loras", "dials"))
+_CONTROLNET_SOURCES = ("model_patches", ("model_patches",), "controlnet", ("controlnet",))
+
+
+def plato_key_choices():
+    return _scan_safetensors(_PLATO_KEY_SOURCES)
+
+
+def plato_key_path(name):
+    return _resolve_safetensors(
+        name, _PLATO_KEY_SOURCES,
+        "Select a Plato Key .safetensors file from ComfyUI's plato_keys or text_encoders directory.",
+    )
+
+
+def dial_choices():
+    return _scan_safetensors(_DIAL_SOURCES)
+
+
+def dial_path(name):
+    return _resolve_safetensors(
+        name, _DIAL_SOURCES,
+        "Select a Dial .safetensors file from ComfyUI's models/dials or models/loras/dials directory.",
+    )
+
+
+def controlnet_choices():
+    return _scan_safetensors(_CONTROLNET_SOURCES)
+
+
+def controlnet_path(name):
+    return _resolve_safetensors(
+        name, _CONTROLNET_SOURCES,
+        "Select a ControlNet .safetensors file from ComfyUI's model_patches or controlnet directory.",
+    )
 
 
 def h3_geometry(latent):
@@ -164,6 +209,54 @@ def _save_audio(directory, key, audio, frames):
     pcm = wave[0, :, :count].detach().to(device="cpu", dtype=torch.float32).transpose(0, 1).contiguous()
     np.save(path, pcm.numpy(), allow_pickle=False)
     return {"file": str(path), "rate": rate}
+
+
+def write_control_media(directory, control_media, frames):
+    images, rate, _ = unpack_video(control_media)
+    images = image_batch(images)
+    if rate <= 0:
+        raise ValueError("Control video frame rate must be positive.")
+    if images.shape[0] == 1:
+        path = directory / "control.png"
+        Image.fromarray(_rgb(images[0]).numpy()).save(path)
+        return path
+    count = max(1, min(frames, round(images.shape[0] * FPS / rate)))
+    if count == 1:
+        path = directory / "control.png"
+        Image.fromarray(_rgb(images[0]).numpy()).save(path)
+        return path
+    indices = None if rate == FPS else [
+        min(images.shape[0] - 1, round(i * rate / FPS)) for i in range(count)
+    ]
+    height, width = int(images.shape[1]), int(images.shape[2])
+    path = directory / "control.mkv"
+    cmd = [
+        "ffmpeg", "-y", "-v", "error", "-nostdin",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(FPS),
+        "-i", "-", "-c:v", "png", str(path),
+    ]
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, creationflags=creationflags)
+    except OSError as error:
+        raise RuntimeError(f"ControlNet video encoding requires ffmpeg on ComfyUI's PATH: {error}") from error
+    try:
+        for start in range(0, count, 8):
+            model_management.throw_exception_if_processing_interrupted()
+            end = min(count, start + 8)
+            source = images[start:end] if indices is None else images[indices[start:end]]
+            proc.stdin.write(_rgb(source).numpy().tobytes())
+        proc.stdin.close()
+        stderr = proc.stderr.read().decode("utf-8", errors="replace").strip()
+        if proc.wait() != 0:
+            raise RuntimeError(f"ffmpeg failed while encoding ControlNet media: {stderr or 'unknown error'}")
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
+    return path
 
 
 def write_media(directory, frames, mode, pictures, videos, audios, first, last,

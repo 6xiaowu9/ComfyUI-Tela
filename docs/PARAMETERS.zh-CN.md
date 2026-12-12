@@ -31,6 +31,10 @@
 | SwiGLU Quant | 高级选项（需 Tela 0.5.19+）。默认开启（`true`），启用量化 DiT MLP 的融合 SwiGLU 激活量化；关闭（`false`）可在 INT8 模型上获得更细腻的皮肤与胶片颗粒纹理。 |
 | Audio Lock Window | 高级选项（需 Tela 0.5.19+）。仅在 `Audio Mode = forced` 时生效，填写 `START-END` 时间区间（需带 `s` 或 `ms` 单位，如 `0.4s-2.8s` 或 `400ms-2800ms`），只锁定 `[start, end)` 片段并在区间外重新生成环境音与音效。 |
 | Plato Key | 高级选项（需 Tela 0.5.19+）。可选 Plato Key 投影 `.safetensors` 文件（自动扫描 `models/plato_keys` 与 `models/text_encoders`），用于搭配更轻量的 Qwen3-VL 2B/4B/8B 文本编码器。 |
+| Dials | 可选（需 Tela 0.5.20+）。连接 **Tela Dial Loader**，叠加免训练引导向量（`--dial`）。 |
+| ControlNet | 可选（需 Tela 0.5.20+，仅单窗）。连接 **Tela ControlNet**，接入深度/姿态/Canny 结构控制（`--controlnet` / `--control`）。 |
+| Spark Reblock Reuse | 高级选项（需 Tela 0.5.20+）。默认开启（`true`），在 Spark 稀疏注意力下复用上一步的块排序；少步蒸馏模型可关闭（`false`）以每步重算。 |
+| Prompt-Only Refs | 高级选项（需 Tela 0.5.20+）。逗号分隔的图像/视频参考名称、标签或槽位（如 `全局图像 1`、`<Video 1>`、`s0,g0`），仅送入提示词编码器并跳过 Video VAE 与 DiT 参考 token 行。不可用于音频参考及首尾帧/锚定图。 |
 
 参考模式按实际输入判断并显示在采样器上。输出依次是 Video Latent、Audio、Images 和 Live Preview。**Inspect Model** 检查 `.comfy_quant`，**Repair copy** 生成 `.tela-fixed.safetensors` 副本，**Repair in place** 会在覆盖前要求确认。
 
@@ -56,7 +60,7 @@
 | `karras` | 在 sigma 范围内使用 Karras 曲线分配步数。 |
 | `exponential` | 在对数 sigma 范围内均匀取样。 |
 
-节点传入 `shift=视频值/音频值`，默认 `12/3`。**Scheduler = tela** 时由引擎生成视频 sigma 序列。接入 **Custom Sigmas** 时，视频按外部序列采样，Audio Shift 仍影响音频 sigma 映射。序列必须在 `[0, 1]` 内严格递减并以 `0` 结尾。实际采样步数等于序列长度减一。 [Tela CLI](https://github.com/sfumato-ai/tela/blob/v0.5.19/docs/cli.md#core-flags)
+节点传入 `shift=视频值/音频值`，默认 `12/3`。**Scheduler = tela** 时由引擎生成视频 sigma 序列。接入 **Custom Sigmas** 时，视频按外部序列采样，Audio Shift 仍影响音频 sigma 映射。序列必须在 `[0, 1]` 内严格递减并以 `0` 结尾。实际采样步数等于序列长度减一。 [Tela CLI](https://github.com/sfumato-ai/tela/blob/v0.5.20/docs/cli.md#core-flags)
 
 ### Attention 与参考选择
 
@@ -122,6 +126,14 @@
 
 用于批量挂载多个 LoRA 并连接到采样器的 **LoRAs** 输入（也支持通过 **Previous LoRAs** 串联多个 LoRA 节点）。支持 `Toggle All` 一键开关、单条开关、搜索选择 `models/loras` 中的 `.safetensors` 文件、点击 `branch` / `merge` 徽章切换挂载模式（默认 `branch`，推荐用于 INT8/INT4 量化模型）、通过 `◀ 数值 ▶` 或直接输入调整强度（步进 `0.05`），以及按住行首 `⋮⋮` 手柄拖动排序，按最终顺序以 `lora=<路径>:<强度>[:branch]` 传给 Tela。
 
+## Tela Dial Loader
+
+用于批量叠加免训练引导向量（Steering Vectors，需 Tela 0.5.20+）并连接到采样器的 **Dials** 输入（支持通过 **Previous Dials** 串联）。支持 `Toggle All` 一键开关、单条开关、搜索选择 `models/dials` 与 `models/loras/dials` 中的 `.safetensors` 文件、点击 `hold` / `free` 徽章切换正交锁定（`hold` 会将其余 dial 正交化避开该向量）、调整强度与拖动排序，按顺序以 `dial=<路径>:<强度>[:hold]` 传给 Tela。
+
+## Tela ControlNet
+
+用于配置 MiniMax-H3 Fun ControlNet（v1/v2，需 Tela 0.5.20+）并连接到采样器的 **ControlNet** 输入。从 `models/model_patches` 或 `models/controlnet` 选择裁剪版（`*_pruned_*`）ControlNet 模型，接入深度、姿态或 Canny 图像/视频到 **Control Media**，并设置 **Strength**、**Start** 与 **End**（满足 `0 <= start <= end <= 1`）。需要单窗采样、INT8/BF16 DiT 权重以及 `PATH` 中的 `ffmpeg`/`ffprobe`。
+
 ## Tela Live Preview
 
 将采样器的 **Live Preview** 接到该节点。**Preview Frames** 控制每个采样步最多显示多少帧，范围为 1–120，默认 16。设为 1 时只显示首帧。TAEH3 从解码后的画面均匀取帧，Latent2RGB 从 latent 序列均匀取帧。可用帧数不足时，显示实际帧数。
@@ -132,10 +144,10 @@
 
 ## Tela Engine Manager
 
-用 **Check Engine** 查看状态，用 **Auto Install** 安装官方版本，或在已安装旧版本时点击 **Update to 0.5.19** 一键升级。自动安装会在 CUDA 13.0+ 驱动上优先选择 `cu134`，否则回退 `cu128`（可通过 `TELA_CUDA=cu134|cu128` 覆盖）。服务端管理员可通过 `TELA_EXECUTABLE` 配置手动安装。已有的 `.runtime/config.json` 路径仍会读取，失效时继续查找已安装版本及系统 PATH。仅在受信部署中设置 `TELA_ALLOW_ENGINE_UPLOAD=1` 启用上传，上传包必须匹配当前平台官方 `cu128` 或 `cu134` 包的 SHA-256。
+用 **Check Engine** 查看状态，用 **Auto Install** 安装官方版本，或在已安装旧版本时点击 **Update to 0.5.20** 一键升级。自动安装会在 CUDA 13.0+ 驱动上优先选择 `cu134`，否则回退 `cu128`（可通过 `TELA_CUDA=cu134|cu128` 覆盖）。服务端管理员可通过 `TELA_EXECUTABLE` 配置手动安装。已有的 `.runtime/config.json` 路径仍会读取，失效时继续查找已安装版本及系统 PATH。仅在受信部署中设置 `TELA_ALLOW_ENGINE_UPLOAD=1` 启用上传，上传包必须匹配当前平台官方 `cu128` 或 `cu134` 包的 SHA-256。
 
 ## Tela Model Inspector
 
 独立模型检查与修复组件。选择扩散模型后点击 **Inspect Model** 检查 `.comfy_quant` 标记与模型能力（`Hybrid`/`Ref2VA`/`FL2VA`/`T2VA`），支持 **Repair Copy**（生成 `.tela-fixed.safetensors` 安全副本）与 **Repair In Place**（二次确认后原地修复）。
 
-API 节点 ID 为 `ComfyTelaH3Sampler`、`ComfyTelaWindow`、`ComfyTelaLoraLoader`、`ComfyTelaPreview`、`ComfyTelaEngineManager` 和 `ComfyTelaModelInspector`，可用 ComfyUI 的 **Save (API Format)** 导出接好的工作流。
+API 节点 ID 为 `ComfyTelaH3Sampler`、`ComfyTelaWindow`、`ComfyTelaLoraLoader`、`ComfyTelaDialLoader`、`ComfyTelaControlNet`、`ComfyTelaPreview`、`ComfyTelaEngineManager` 和 `ComfyTelaModelInspector`，可用 ComfyUI 的 **Save (API Format)** 导出接好的工作流。

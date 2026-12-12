@@ -5,6 +5,7 @@ const nodeId = "ComfyTelaH3Sampler";
 const previewId = "ComfyTelaPreview";
 const windowId = "ComfyTelaWindow";
 const loraLoaderId = "ComfyTelaLoraLoader";
+const dialLoaderId = "ComfyTelaDialLoader";
 const engineId = "ComfyTelaEngineManager";
 const inspectorId = "ComfyTelaModelInspector";
 const eventName = "comfy-tela.status";
@@ -1330,7 +1331,7 @@ api.addEventListener(eventName, ({ detail }) => {
     }
 });
 
-function openLoraMenu(anchor, onSelect) {
+function openFilePickerMenu(anchor, endpoint, field, placeholder, emptyText, onSelect) {
     document.querySelectorAll(".tela-lora-menu").forEach(el => el.remove());
     const menu = make("div", document.body);
     menu.className = "tela-lora-menu";
@@ -1339,11 +1340,11 @@ function openLoraMenu(anchor, onSelect) {
     menu.style.top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 292)) + "px";
     const search = make("input", menu);
     search.type = "text";
-    search.placeholder = "Search LoRAs...";
+    search.placeholder = placeholder;
     const list = make("div", menu);
     list.className = "tela-lora-menu-list";
-    make("p", list, "Loading LoRAs...");
-    let allLoras = [];
+    make("p", list, "Loading...");
+    let allItems = [];
     const close = () => {
         menu.remove();
         document.removeEventListener("mousedown", onOutside, true);
@@ -1360,9 +1361,9 @@ function openLoraMenu(anchor, onSelect) {
     const renderOptions = query => {
         list.replaceChildren();
         const q = query.trim().toLowerCase();
-        const filtered = allLoras.filter(name => name.toLowerCase().includes(q));
+        const filtered = allItems.filter(name => name.toLowerCase().includes(q));
         if (!filtered.length) {
-            make("p", list, allLoras.length ? "No matching LoRAs" : "No .safetensors files in models/loras");
+            make("p", list, allItems.length ? "No matching files" : emptyText);
             return;
         }
         for (const name of filtered) {
@@ -1376,14 +1377,26 @@ function openLoraMenu(anchor, onSelect) {
         }
     };
     search.addEventListener("input", () => renderOptions(search.value));
-    request("loras").then(data => {
-        allLoras = data?.loras ?? [];
+    request(endpoint).then(data => {
+        allItems = data?.[field] ?? [];
         renderOptions(search.value);
         search.focus();
     }).catch(err => {
         list.replaceChildren();
-        make("p", list, err.message || "Failed to load LoRAs");
+        make("p", list, err.message || "Failed to load list");
     });
+}
+
+function openLoraMenu(anchor, onSelect) {
+    return openFilePickerMenu(
+        anchor, "loras", "loras", "Search LoRAs...", "No .safetensors files in models/loras", onSelect,
+    );
+}
+
+function openDialMenu(anchor, onSelect) {
+    return openFilePickerMenu(
+        anchor, "dials", "dials", "Search Dials...", "No .safetensors files in models/dials or models/loras/dials", onSelect,
+    );
 }
 
 function attachLoraLoader(node) {
@@ -1581,6 +1594,206 @@ function attachLoraLoader(node) {
     load();
     render();
     node.addDOMWidget("tela_lora_loader", "section", root, {
+        serialize: false, hideOnZoom: true, getMinHeight: () => Math.max(106, 68 + items.length * 29),
+    });
+    node.setSize?.([Math.max(node.size?.[0] ?? 0, 440), Math.max(node.size?.[1] ?? 0, 150)]);
+}
+
+function attachDialLoader(node) {
+    const widget = node.widgets?.find(item => item.name === "dials_json");
+    if (widget) {
+        widget.type = "converted-widget";
+        widget.hidden = true;
+        widget.computeSize = () => [0, -4];
+    }
+    const root = document.createElement("section");
+    root.className = "tela-lora-panel";
+    const head = make("div", root);
+    head.className = "tela-lora-head";
+    const headLeft = make("div", head);
+    headLeft.className = "tela-lora-head-left";
+    const toggleAllBtn = make("button", headLeft);
+    toggleAllBtn.type = "button";
+    toggleAllBtn.className = "tela-lora-switch";
+    toggleAllBtn.setAttribute("aria-label", "Toggle All Dials");
+    make("span", headLeft, "Toggle All");
+    make("span", head, "Strength");
+    const list = make("div", root);
+    list.className = "tela-lora-list";
+    const addBtn = make("button", root, "+ Add Dial");
+    addBtn.type = "button";
+    addBtn.className = "tela-lora-add";
+
+    let items = [];
+    let dragIndex = -1;
+
+    const load = () => {
+        try {
+            const parsed = JSON.parse(widget?.value || "[]");
+            items = Array.isArray(parsed) ? parsed.map(item => ({
+                on: item?.on !== false,
+                dial: String(item?.dial ?? ""),
+                strength: Number.isFinite(Number(item?.strength)) ? Number(item.strength) : 1.0,
+                hold: Boolean(item?.hold),
+            })) : [];
+        } catch {
+            items = [];
+        }
+    };
+
+    const save = () => {
+        if (widget) widget.value = JSON.stringify(items);
+        node.setDirtyCanvas?.(true, true);
+    };
+
+    const updateSize = () => {
+        const minH = Math.max(106, 68 + items.length * 29);
+        if (node.size) {
+            node.setSize?.([Math.max(node.size[0], 440), Math.max(node.size[1], minH + 34)]);
+        }
+    };
+
+    const render = () => {
+        const allOn = items.length > 0 && items.every(item => item.on);
+        toggleAllBtn.classList.toggle("is-on", allOn);
+        list.replaceChildren();
+        items.forEach((item, index) => {
+            const rowEl = make("div", list);
+            rowEl.className = "tela-lora-row" + (item.on ? "" : " is-off");
+            rowEl.draggable = true;
+            rowEl.addEventListener("dragstart", event => {
+                dragIndex = index;
+                rowEl.classList.add("is-dragging");
+                event.dataTransfer.effectAllowed = "move";
+                event.dataTransfer.setData("text/plain", String(index));
+            });
+            rowEl.addEventListener("dragend", () => {
+                dragIndex = -1;
+                rowEl.classList.remove("is-dragging");
+                list.querySelectorAll(".is-over").forEach(el => el.classList.remove("is-over"));
+            });
+            rowEl.addEventListener("dragover", event => {
+                if (dragIndex === -1 || dragIndex === index) return;
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "move";
+                rowEl.classList.add("is-over");
+            });
+            rowEl.addEventListener("dragleave", () => rowEl.classList.remove("is-over"));
+            rowEl.addEventListener("drop", event => {
+                event.preventDefault();
+                rowEl.classList.remove("is-over");
+                if (dragIndex === -1 || dragIndex === index) return;
+                const [moved] = items.splice(dragIndex, 1);
+                items.splice(index, 0, moved);
+                dragIndex = -1;
+                save();
+                render();
+            });
+
+            const handle = make("span", rowEl, "⋮⋮");
+            handle.className = "tela-lora-handle";
+            handle.title = "Drag to reorder";
+
+            const sw = make("button", rowEl);
+            sw.type = "button";
+            sw.className = "tela-lora-switch" + (item.on ? " is-on" : "");
+            sw.addEventListener("click", () => {
+                item.on = !item.on;
+                save();
+                render();
+            });
+
+            const nameBtn = make("button", rowEl, item.dial || "(select Dial)");
+            nameBtn.type = "button";
+            nameBtn.className = "tela-lora-name";
+            nameBtn.title = item.dial;
+            nameBtn.addEventListener("click", () => {
+                openDialMenu(nameBtn, selected => {
+                    item.dial = selected;
+                    save();
+                    render();
+                });
+            });
+
+            const holdBtn = make("button", rowEl, item.hold ? "hold" : "free");
+            holdBtn.type = "button";
+            holdBtn.className = "tela-lora-mode" + (item.hold ? " is-branch" : "");
+            holdBtn.title = item.hold
+                ? "hold: orthogonalize other dials against this steering vector"
+                : "free: standard additive steering vector";
+            holdBtn.addEventListener("click", () => {
+                item.hold = !item.hold;
+                save();
+                render();
+            });
+
+            const strengthBox = make("div", rowEl);
+            strengthBox.className = "tela-lora-strength";
+            const dec = make("button", strengthBox, "◀");
+            dec.type = "button";
+            dec.className = "tela-lora-step";
+            const val = make("input", strengthBox);
+            val.type = "text";
+            val.className = "tela-lora-val";
+            val.value = item.strength.toFixed(2);
+            const inc = make("button", strengthBox, "▶");
+            inc.type = "button";
+            inc.className = "tela-lora-step";
+
+            const setStrength = next => {
+                const clamped = Math.max(-10, Math.min(10, Math.round(next * 100) / 100));
+                item.strength = clamped;
+                val.value = clamped.toFixed(2);
+                save();
+            };
+            dec.addEventListener("click", () => setStrength(item.strength - 0.1));
+            inc.addEventListener("click", () => setStrength(item.strength + 0.1));
+            val.addEventListener("change", () => {
+                const parsed = Number.parseFloat(val.value);
+                setStrength(Number.isFinite(parsed) ? parsed : item.strength);
+            });
+            val.addEventListener("mousedown", event => event.stopPropagation());
+
+            const del = make("button", rowEl, "×");
+            del.type = "button";
+            del.className = "tela-lora-del";
+            del.title = "Remove Dial";
+            del.addEventListener("click", () => {
+                items.splice(index, 1);
+                save();
+                render();
+            });
+        });
+        updateSize();
+    };
+
+    toggleAllBtn.addEventListener("click", () => {
+        if (!items.length) return;
+        const next = !items.every(item => item.on);
+        for (const item of items) item.on = next;
+        save();
+        render();
+    });
+
+    addBtn.addEventListener("click", () => {
+        openDialMenu(addBtn, selected => {
+            items.push({ on: true, dial: selected, strength: 1.0, hold: false });
+            save();
+            render();
+        });
+    });
+
+    const previousConfigure = node.onConfigure;
+    node.onConfigure = function () {
+        const result = previousConfigure?.apply(this, arguments);
+        load();
+        render();
+        return result;
+    };
+
+    load();
+    render();
+    node.addDOMWidget("tela_dial_loader", "section", root, {
         serialize: false, hideOnZoom: true, getMinHeight: () => Math.max(106, 68 + items.length * 29),
     });
     node.setSize?.([Math.max(node.size?.[0] ?? 0, 440), Math.max(node.size?.[1] ?? 0, 150)]);
@@ -1921,6 +2134,7 @@ app.registerExtension({
         if (node.comfyClass === previewId || node.type === previewId) attachPreview(node);
         if (node.comfyClass === windowId || node.type === windowId) attachWindow(node);
         if (node.comfyClass === loraLoaderId || node.type === loraLoaderId) attachLoraLoader(node);
+        if (node.comfyClass === dialLoaderId || node.type === dialLoaderId) attachDialLoader(node);
         if (node.comfyClass === engineId || node.type === engineId) attachEngineManager(node);
         if (node.comfyClass === inspectorId || node.type === inspectorId) attachModelInspector(node);
     },

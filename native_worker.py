@@ -75,35 +75,60 @@ CALLBACK = c.CFUNCTYPE(None, c.c_void_p, c.POINTER(Progress))
 ENCODE_START, ENCODE_DONE, SAMPLE_START, BLOCK, STEP_X0, DECODE_START, DECODE_DONE, DONE, CALIBRATE = range(9)
 
 
-def bind(library):
-    library.h3_abi_version.restype = c.c_uint32
-    abi = library.h3_abi_version()
+class NativeAPI:
+    def __init__(self, library, prefix):
+        self.library = library
+        self.prefix = prefix
+        self.utf8_paths = prefix == "tela"
+        self.abi_version = getattr(library, f"{prefix}_abi_version")
+        self.open_ex = getattr(library, f"{prefix}_open_ex")
+        self.get_output_spec = getattr(library, f"{prefix}_get_output_spec")
+        self.render = getattr(library, f"{prefix}_render")
+        self.set_progress = getattr(library, f"{prefix}_set_progress")
+        self.error = getattr(library, f"{prefix}_error")
+        self.close = getattr(library, f"{prefix}_close")
+
+
+def bind_api(library):
+    prefix = "tela" if hasattr(library, "tela_abi_version") else "h3" if hasattr(library, "h3_abi_version") else None
+    if prefix is None:
+        raise RuntimeError("Tela library does not export tela_abi_version or h3_abi_version.")
+    api = NativeAPI(library, prefix)
+    api.abi_version.restype = c.c_uint32
+    abi = api.abi_version()
     if abi != 5:
-        raise RuntimeError(f"Expected Tela H3 ABI 5, found {abi}.")
+        raise RuntimeError(f"Expected Tela ABI 5, found {abi}.")
     for name, structure in (
         ("inputs", Inputs), ("outputs", Outputs), ("picture", Picture), ("video", Video),
         ("audio_ref", AudioRef), ("output_spec", OutputSpec), ("progress_event", Progress),
     ):
-        measure = getattr(library, f"h3_{name}_bytes")
+        measure = getattr(library, f"{prefix}_{name}_bytes")
         measure.restype = c.c_size_t
         if measure() != c.sizeof(structure):
             raise RuntimeError(f"Tela reported an incompatible ABI structure size: {name}")
-    library.h3_open_ex.argtypes = [c.POINTER(c.c_char_p), c.c_int, CALLBACK, c.c_void_p]
-    library.h3_open_ex.restype = c.c_void_p
-    library.h3_get_output_spec.argtypes = [c.c_void_p, c.POINTER(OutputSpec)]
-    library.h3_get_output_spec.restype = c.c_int
-    library.h3_render.argtypes = [c.c_void_p, c.POINTER(Inputs), c.POINTER(Outputs)]
-    library.h3_render.restype = c.c_int
-    library.h3_set_progress.argtypes = [c.c_void_p, CALLBACK, c.c_void_p]
-    library.h3_set_progress.restype = None
-    library.h3_error.argtypes = [c.c_void_p]
-    library.h3_error.restype = c.c_char_p
-    library.h3_close.argtypes = [c.c_void_p]
-    library.h3_close.restype = None
+    api.open_ex.argtypes = [c.POINTER(c.c_char_p), c.c_int, CALLBACK, c.c_void_p]
+    api.open_ex.restype = c.c_void_p
+    api.get_output_spec.argtypes = [c.c_void_p, c.POINTER(OutputSpec)]
+    api.get_output_spec.restype = c.c_int
+    api.render.argtypes = [c.c_void_p, c.POINTER(Inputs), c.POINTER(Outputs)]
+    api.render.restype = c.c_int
+    api.set_progress.argtypes = [c.c_void_p, CALLBACK, c.c_void_p]
+    api.set_progress.restype = None
+    api.error.argtypes = [c.c_void_p]
+    api.error.restype = c.c_char_p
+    api.close.argtypes = [c.c_void_p]
+    api.close.restype = None
+    return abi, api
+
+
+def bind(library):
+    abi, _ = bind_api(library)
     return abi
 
 
-def _native_option(option):
+def _native_option(option, *, utf8_paths=False):
+    if utf8_paths:
+        return option.encode("utf-8")
     key, _, value = option.partition("=")
     if os.name == "nt" and key in {
         "checkpoint", "text-encoder", "video-vae", "video-vae-decode", "audio-vae",
@@ -119,8 +144,8 @@ def _native_option(option):
     return option.encode("utf-8")
 
 
-def _native_error(library, engine):
-    value = library.h3_error(engine) or b"Unknown Tela error."
+def _native_error(api, engine):
+    value = api.error(engine) or b"Unknown Tela error."
     try:
         return value.decode("utf-8")
     except UnicodeDecodeError:
@@ -238,11 +263,13 @@ def _write_outputs(directory, job, output, np):
     return rate
 
 
-def render(directory, job, library):
+def render(directory, job, api):
     import numpy as np
 
     inputs, keep_alive = _inputs(job, np)
-    options = (c.c_char_p * len(job["options"]))(*(_native_option(value) for value in job["options"]))
+    options = (c.c_char_p * len(job["options"]))(*(
+        _native_option(value, utf8_paths=api.utf8_paths) for value in job["options"]
+    ))
     capture = PreviewCapture(np, directory, job["preview_frames"])
     with (directory / "events.ndjson").open("w", encoding="utf-8", buffering=1) as events:
         def emit(data):
@@ -276,16 +303,16 @@ def render(directory, job, library):
             except Exception as error:
                 callback_error = str(error)
 
-        engine = library.h3_open_ex(options, len(options), progress, None)
+        engine = api.open_ex(options, len(options), progress, None)
         if not engine:
-            raise RuntimeError(_native_error(library, None))
+            raise RuntimeError(_native_error(api, None))
         try:
             spec = OutputSpec()
-            if library.h3_get_output_spec(engine, c.byref(spec)) or (spec.family, spec.latent_c, spec.fps) != (b"h3", 24, 24):
+            if api.get_output_spec(engine, c.byref(spec)) or (spec.family, spec.latent_c, spec.fps) != (b"h3", 24, 24):
                 raise RuntimeError("Select a Tela-compatible MiniMax H3 audio-video checkpoint.")
             result = Outputs()
-            if library.h3_render(engine, c.byref(inputs), c.byref(result)):
-                raise RuntimeError(_native_error(library, engine))
+            if api.render(engine, c.byref(inputs), c.byref(result)):
+                raise RuntimeError(_native_error(api, engine))
             if callback_error:
                 raise RuntimeError(f"Tela callback transport failed: {callback_error}")
             native_times = [result.step_ms[i] for i in range(result.steps)] if result.step_ms else []
@@ -298,8 +325,8 @@ def render(directory, job, library):
             emit({"phase": "done", "audio_rate": rate, "completed": len(native_times),
                   "timings_match": timings_match, "peak_mib": round(result.peak_bytes / 1048576)})
         finally:
-            library.h3_set_progress(engine, CALLBACK(), None)
-            library.h3_close(engine)
+            api.set_progress(engine, CALLBACK(), None)
+            api.close(engine)
             del keep_alive
 
 
@@ -311,11 +338,11 @@ def main():
     directory_handle = os.add_dll_directory(str(library_path.parent)) if os.name == "nt" else None
     try:
         library = c.CDLL(str(library_path))
-        abi = bind(library)
+        abi, api = bind_api(library)
         if verify:
             print(abi)
         else:
-            render(config.parent, job, library)
+            render(config.parent, job, api)
     finally:
         if directory_handle:
             directory_handle.close()

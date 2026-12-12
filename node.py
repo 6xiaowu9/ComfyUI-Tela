@@ -21,6 +21,8 @@ from . import backend, checkpoint as headers, runtime, sampling
 NODE_ID = "ComfyTelaH3Sampler"
 WINDOW_ID = "ComfyTelaWindow"
 LORA_LOADER_ID = "ComfyTelaLoraLoader"
+DIAL_LOADER_ID = "ComfyTelaDialLoader"
+CONTROLNET_ID = "ComfyTelaControlNet"
 ENGINE_ID = "ComfyTelaEngineManager"
 INSPECTOR_ID = "ComfyTelaModelInspector"
 PREFIX = "/comfy-tela"
@@ -30,6 +32,8 @@ NONE = "(none)"
 _ROUTE_SERVERS = set()
 WINDOWS = io.Custom("TELA_WINDOWS")
 LORAS = io.Custom("TELA_LORAS")
+DIALS = io.Custom("TELA_DIALS")
+CONTROLNET = io.Custom("TELA_CONTROLNET")
 LIVE_PREVIEW = io.Custom("TELA_LIVE_PREVIEW")
 PREVIEW_ID = "ComfyTelaPreview"
 PREVIEW_HISTORY_LIMIT = 8
@@ -124,6 +128,87 @@ class TelaLoraLoader(io.ComfyNode):
         entries = sampling.parse_loras(loras_json)
         combined = (*tuple(previous or ()), *entries)
         return io.NodeOutput(combined)
+
+
+class TelaDialLoader(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id=DIAL_LOADER_ID, display_name="Tela Dial Loader", category="Tela/H3",
+            description="Stack training-free steering vectors (--dial) for Tela 0.5.20+.",
+            inputs=[
+                DIALS.Input("previous", display_name="Previous Dials", optional=True),
+                io.String.Input("dials_json", display_name="Dials", default="[]", optional=True, socketless=True),
+            ],
+            outputs=[DIALS.Output("dials", display_name="Dials")],
+        )
+
+    @classmethod
+    def fingerprint_inputs(cls, dials_json="[]", **_inputs):
+        signature = []
+        try:
+            entries = sampling.parse_dials(dials_json)
+        except ValueError:
+            return float("nan")
+        for item in entries:
+            if not item["on"]:
+                continue
+            try:
+                stat = backend.dial_path(item["dial"]).stat()
+            except (OSError, ValueError):
+                return float("nan")
+            signature.append((item["dial"], item["strength"], item["hold"], stat.st_mtime_ns, stat.st_size, stat.st_ino))
+        return signature
+
+    @classmethod
+    def execute(cls, dials_json="[]", previous=None):
+        entries = sampling.parse_dials(dials_json)
+        combined = (*tuple(previous or ()), *entries)
+        return io.NodeOutput(combined)
+
+
+class TelaControlNet(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id=CONTROLNET_ID, display_name="Tela ControlNet", category="Tela/H3",
+            description="Configure MiniMax-H3 Fun ControlNet (depth, pose, Canny) for Tela 0.5.20+ (single window).",
+            inputs=[
+                _enum("controlnet", [SELECT, *backend.controlnet_choices()], display_name="ControlNet Model",
+                      default=SELECT,
+                      tooltip="Pruned ControlNet .safetensors from models/model_patches or models/controlnet."),
+                io.MultiType.Input("control_media", [io.Video, io.Image], display_name="Control Media",
+                                   tooltip="Depth, pose, or Canny control image or video (24 fps)."),
+                io.Float.Input("strength", display_name="Strength", default=1.0, min=0.0, max=10.0, step=0.05),
+                io.Float.Input("start", display_name="Start", default=0.0, min=0.0, max=1.0, step=0.01,
+                               tooltip="Normalized schedule start in [0, 1]."),
+                io.Float.Input("end", display_name="End", default=1.0, min=0.0, max=1.0, step=0.01,
+                               tooltip="Normalized schedule end in [0, 1]."),
+            ],
+            outputs=[CONTROLNET.Output("controlnet", display_name="ControlNet")],
+        )
+
+    @classmethod
+    def fingerprint_inputs(cls, controlnet=SELECT, strength=1.0, start=0.0, end=1.0, **_inputs):
+        if not isinstance(controlnet, str):
+            return float("nan")
+        try:
+            stat = backend.controlnet_path(controlnet).stat()
+        except (OSError, ValueError):
+            return float("nan")
+        return (controlnet, float(strength), float(start), float(end), stat.st_mtime_ns, stat.st_size, stat.st_ino)
+
+    @classmethod
+    def execute(cls, controlnet, control_media, strength=1.0, start=0.0, end=1.0):
+        path = backend.controlnet_path(controlnet).resolve()
+        sampling.validate_controlnet(strength, start, end)
+        return io.NodeOutput({
+            "path": str(path),
+            "strength": float(strength),
+            "start": float(start),
+            "end": float(end),
+            "media": control_media,
+        })
 
 
 def _prompt_node_map(dynprompt):
@@ -340,6 +425,16 @@ class TelaH3Sampler(io.ComfyNode):
                 io.String.Input("audio_lock_window", display_name="Audio Lock Window", default="", optional=True, advanced=True,
                                 tooltip="Partial dialogue lock window in Forced Audio Mode (Tela 0.5.19+), e.g. 0.4s-2.8s or 400ms-2800ms."),
                 _plato_keys("plato_key", "Plato Key"),
+                DIALS.Input("dials", display_name="Dials", optional=True,
+                            tooltip="Connect Tela Dial Loader to apply training-free steering vectors (Tela 0.5.20+)."),
+                CONTROLNET.Input("controlnet", display_name="ControlNet", optional=True,
+                                 tooltip="Connect Tela ControlNet for depth/pose/Canny structure control (Tela 0.5.20+, single window)."),
+                io.Boolean.Input("spark_reblock_reuse", display_name="Spark Reblock Reuse", default=True, optional=True,
+                                 advanced=True,
+                                 tooltip="Reuse the previous sparse step's block ordering under Spark attention (Tela 0.5.20+). Disable on few-step distilled runs to recompute each step."),
+                io.String.Input("prompt_only_refs", display_name="Prompt-Only Refs", default="", optional=True,
+                                advanced=True,
+                                tooltip="Comma-separated image/video refs sent only to the prompt encoder, skipping Video VAE & DiT ref tokens (Tela 0.5.20+), e.g. 全局图像 1, <Video 1>, or s0,g0."),
             ],
             outputs=[
                 io.Latent.Output("video_latent", display_name="Video Latent"),
@@ -383,7 +478,8 @@ class TelaH3Sampler(io.ComfyNode):
                 vram_limit_gb=0, use_guide_audio=False,
                 scheduler="tela", reference_selection="mentioned", ref_image_size="auto", ram_budget_gb=0,
                 audio_mode="generate", cfg=1.0, negative_prompt="", audio_shift=3.0, keyframe_until=0,
-                native_sampler="euler", swiglu_quant=True, audio_lock_window="", plato_key=NONE):
+                native_sampler="euler", swiglu_quant=True, audio_lock_window="", plato_key=NONE,
+                dials=None, controlnet=None, spark_reblock_reuse=True, prompt_only_refs=""):
         server = PromptServer.instance
         client = server.client_id
         unique_id = cls.hidden.unique_id
@@ -466,6 +562,14 @@ class TelaH3Sampler(io.ComfyNode):
             for item in sampling.parse_loras(list(loras or ())):
                 if item["on"] and item["strength"] != 0:
                     active_loras.append((backend.model_path("loras", item["lora"]).resolve(), item["strength"], item["mode"]))
+            active_dials = []
+            for item in sampling.parse_dials(list(dials or ())):
+                if item["on"] and item["strength"] != 0:
+                    active_dials.append((backend.dial_path(item["dial"]).resolve(), item["strength"], item["hold"]))
+            if controlnet is not None:
+                if not isinstance(controlnet, dict) or not controlnet.get("path") or controlnet.get("media") is None:
+                    raise ValueError("Connect a valid Tela ControlNet node.")
+                sampling.validate_controlnet(controlnet.get("strength", 1.0), controlnet.get("start", 0.0), controlnet.get("end", 1.0))
             window_prompts, window_frames, window_overlap, window_blend, exact_count = sampling.window_settings(entries)
             if window_count not in ("auto", "match_inputs"):
                 raise ValueError("Invalid Window Count setting. Choose auto or match_inputs.")
@@ -550,12 +654,21 @@ class TelaH3Sampler(io.ComfyNode):
 
             report({"phase": "references", "windows": reference_view()})
             parts = sampling.resolve_reference_prompts(parts, manifest)
+            mapping = None
             if reference_selection == "mentioned":
                 pictures, guides, audio_refs, parts, mapping = sampling.select_references(
                     parts, manifest, pictures, guides, audio_refs, forced_audio=audio_mode == "forced", native_anchors=True)
                 for item in manifest:
                     item["submitted_tag"] = mapping.get(item["tag"])
                 report({"phase": "references", "windows": reference_view()})
+            pinned_tags = {
+                f"<Picture {index}>"
+                for index, (_, pic_label, pic_scope) in enumerate(pictures, 1)
+                if (pic_scope, pic_label) in frame_pins
+            }
+            prompt_refs_opt, prompt_only_sheets, prompt_only_guides = sampling.resolve_prompt_only_refs(
+                prompt_only_refs, manifest, len(pictures), len(guides), mapping=mapping, pinned_tags=pinned_tags,
+            )
             window_references = reference_view()
             if len(guides) > 16 or len(audio_refs) > 16:
                 raise ValueError("Tela accepts up to 16 reference videos and 16 independent audio tracks per render. Use Mentioned or remove some references.")
@@ -597,11 +710,13 @@ class TelaH3Sampler(io.ComfyNode):
             picture_sizes = [
                 ((image.shape[0] * image.shape[1]) / sampling.MIB if ref_image_size == "max"
                  else target_mp if ref_image_size == "match" else 0.0, scope)
-                for image, _, scope in pictures
+                for idx, (image, _, scope) in enumerate(pictures)
+                if idx not in prompt_only_sheets
             ]
             picture_sizes.extend((0.0, None) for image in (first, last) if image is not None)
             guide_sizes = [((image.shape[2], image.shape[1], count), scope)
-                           for (image, count, _, _), scope in guides]
+                           for idx, ((image, count, _, _), scope) in enumerate(guides)
+                           if idx not in prompt_only_guides]
             tracks = list(zip(audio_lengths, audio_scopes)) + guide_audio_lengths
             reference_loads = tuple(
                 ([size for size, scope in picture_sizes if scope in (None, index)],
@@ -631,12 +746,22 @@ class TelaH3Sampler(io.ComfyNode):
                 raise ValueError("Audio Lock Window requires Tela 0.5.19 or later.")
             if plato_path is not None and (engine_patch is None or engine_patch < 19):
                 raise ValueError("Plato Key requires Tela 0.5.19 or later.")
+            if active_dials and (engine_patch is None or engine_patch < 20):
+                raise ValueError("Dials require Tela 0.5.20 or later.")
+            if controlnet is not None and (engine_patch is None or engine_patch < 20):
+                raise ValueError("ControlNet requires Tela 0.5.20 or later.")
+            if not spark_reblock_reuse and (engine_patch is None or engine_patch < 20):
+                raise ValueError("Disabling Spark Reblock Reuse requires Tela 0.5.20 or later.")
+            if prompt_refs_opt and (engine_patch is None or engine_patch < 20):
+                raise ValueError("Prompt-Only Refs requires Tela 0.5.20 or later.")
             total = resources.get("vram_total_mib", resources["vram_mib"])
             vram_limit, vram_reserve = sampling.clamp_vram(total, vram_limit, vram_reserve)
             report({"phase": "vram", "total": total, "limit": vram_limit, "reserve": vram_reserve})
             native_hybrid = engine_patch is not None and engine_patch >= 12 and resources["has_image_tools"]
             if mode == "FL2VA" and not resources["has_image_tools"]:
                 raise RuntimeError("Tela's native first/last-frame decoder needs ffmpeg and ffprobe on ComfyUI's PATH.")
+            if controlnet is not None and not resources["has_image_tools"]:
+                raise RuntimeError("Tela ControlNet media decoding needs ffmpeg and ffprobe on ComfyUI's PATH.")
             ram_mib = min(resources["ram_mib"], system_memory.virtual_memory_available() // sampling.MIB)
             window_policy = "auto" if len(entries) == 1 and len(parts) > 1 else "single" if window_frames >= frames else "manual"
             plan = sampling.plan_windows(
@@ -651,6 +776,8 @@ class TelaH3Sampler(io.ComfyNode):
                     raise ValueError(f"{sampler} requires one window or pin blend for multi-window renders.")
                 if cfg > 1:
                     raise ValueError("CFG above 1 requires one sampling window.")
+                if controlnet is not None:
+                    raise ValueError("ControlNet requires one sampling window.")
                 if keyframe_until and (first is not None or last is not None or frame_pins):
                     raise ValueError("Keyframe Until above 0 requires one sampling window when keyframes are active.")
             plan_view = plan.display(len(parts))
@@ -683,6 +810,22 @@ class TelaH3Sampler(io.ComfyNode):
                     options.append(f"plato-key={plato_path.resolve()}")
                 if not swiglu_quant:
                     options.append("swiglu-quant=off")
+                if not spark_reblock_reuse:
+                    options.append("spark-reblock-reuse=off")
+                if prompt_refs_opt:
+                    options.append(f"prompt-refs={prompt_refs_opt}")
+                if active_dials:
+                    options.append("dial=none")
+                    options.extend(
+                        f"dial={path}:{strength:g}" + (":hold" if hold else "")
+                        for path, strength, hold in active_dials
+                    )
+                if controlnet is not None:
+                    control_file = backend.write_control_media(directory, controlnet["media"], frames)
+                    options.append(
+                        f"controlnet={controlnet['path']}:{controlnet['strength']:g}:{controlnet['start']:g}:{controlnet['end']:g}"
+                    )
+                    options.append(f"control={control_file}")
                 if ram_budget:
                     options.append(f"ram-budget={ram_budget}mb")
                 if keyframe_until:
@@ -745,6 +888,10 @@ def register_routes():
     async def list_loras(request):
         files = [name for name in folder_paths.get_filename_list("loras") if name.lower().endswith(".safetensors")]
         return web.json_response({"loras": files})
+
+    @routes.get(PREFIX + "/dials")
+    async def list_dials(request):
+        return web.json_response({"dials": backend.dial_choices()})
 
     @routes.get(PREFIX + "/engine")
     async def engine_status(request):
