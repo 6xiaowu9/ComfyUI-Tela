@@ -1,11 +1,11 @@
-"""The single public ComfyUI node and its in-node controls."""
+"""ComfyUI nodes and in-node controls."""
 
 import asyncio
 import json
 import os
 from pathlib import Path
-import shutil
 import tempfile
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from aiohttp import web
@@ -15,7 +15,7 @@ from comfy_api.latest import io
 import folder_paths
 from server import PromptServer
 
-from . import backend, checkpoint as headers, runtime, sampling
+from . import backend, checkpoint as headers, runtime, sampling, video_io
 
 
 NODE_ID = "ComfyTelaH3Sampler"
@@ -25,6 +25,8 @@ DIAL_LOADER_ID = "ComfyTelaDialLoader"
 CONTROLNET_ID = "ComfyTelaControlNet"
 ENGINE_ID = "ComfyTelaEngineManager"
 INSPECTOR_ID = "ComfyTelaModelInspector"
+STATUS_ID = "ComfyTelaStatus"
+ADVANCED_OPTIONS_ID = "ComfyTelaAdvancedOptions"
 PREFIX = "/comfy-tela"
 EVENT = "comfy-tela.status"
 SELECT = "(select a safetensors file)"
@@ -35,6 +37,8 @@ LORAS = io.Custom("TELA_LORAS")
 DIALS = io.Custom("TELA_DIALS")
 CONTROLNET = io.Custom("TELA_CONTROLNET")
 LIVE_PREVIEW = io.Custom("TELA_LIVE_PREVIEW")
+STATUS = io.Custom("TELA_STATUS")
+ADVANCED_OPTIONS = io.Custom("TELA_ADVANCED_OPTIONS")
 PREVIEW_ID = "ComfyTelaPreview"
 PREVIEW_HISTORY_LIMIT = 8
 SCHEDULERS = ("tela", "simple", "normal", "sgm_uniform", "karras", "exponential")
@@ -51,10 +55,10 @@ def _models(input_id, directory, preferred, label):
     return _enum(input_id, [SELECT, *choices], display_name=label, default=preferred if preferred in choices else SELECT)
 
 
-def _plato_keys(input_id, label):
+def _plato_keys(input_id, label, *, advanced=True):
     return _enum(
         input_id, [NONE, *backend.plato_key_choices()], display_name=label, default=NONE,
-        optional=True, advanced=True,
+        optional=True, advanced=advanced,
         tooltip="Optional Plato Key projection .safetensors for smaller Qwen3-VL text encoders (Tela 0.5.19+). Searches models/plato_keys and models/text_encoders.",
     )
 
@@ -306,6 +310,8 @@ class TelaPreview(io.ComfyNode):
                 max_resolution=1024, jpeg_quality=80, loop=True):
         config = _preview_config(preview_method, taeh3_model, preview_frames, max_resolution, jpeg_quality)
         ui = {key: value for key, value in preview.items() if key not in ("latent", "config")}
+        if "latent" not in preview and not ui.get("error") and (not ui.get("history") or preview.get("config") != config):
+            ui["error"] = "Video mode has no saved latent. Re-run to refresh the live preview."
         if "latent" in preview and (preview.get("config") != config or not ui.get("history")):
             ui.update(history=[], error=None)
             try:
@@ -324,12 +330,162 @@ class TelaPreview(io.ComfyNode):
         return io.NodeOutput(ui={"tela_preview": [{**ui, "fps": fps, "loop": loop}]})
 
 
+def _unpack_options(value, kind, label):
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or ("_kind" in value and value["_kind"] != kind):
+        raise ValueError(f"Connect a valid {label} node.")
+    return value
+
+
+class TelaStatusDisplay(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id=STATUS_ID, display_name="Tela Render Info", category="Tela/H3",
+            description="Display live progress, render mode, VRAM/RAM/disk estimates, window layout, and warnings from Tela H3 Sampler's Render Info output, and emit the full summary as a JSON string.",
+            is_output_node=True,
+            inputs=[STATUS.Input("status", display_name="Render Info")],
+            outputs=[io.String.Output("json", display_name="JSON")],
+        )
+
+    @classmethod
+    def execute(cls, status):
+        payload = status if isinstance(status, dict) else {}
+        serialized = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+        return io.NodeOutput(serialized, ui={"tela_status": [payload]})
+
+
+class TelaAdvancedOptions(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id=ADVANCED_OPTIONS_ID, display_name="Tela Advanced Options", category="Tela/H3",
+            description="Optional advanced and infrequent overrides for Tela H3 Sampler (sampler, window count, reference selection, audio/output mode, VRAM/RAM budgets, CFG, shifts, quantization, Plato Key, keyframe release, prompt-only refs, and group retry/resume).",
+            inputs=[
+                io.Combo.Input("native_sampler", options=list(sampling.SAMPLERS), display_name="Sampler", default="euler",
+                               optional=True, socketless=True,
+                               tooltip="Choose a Tela sampler. Legacy Sampler connected on Tela H3 Sampler takes precedence."),
+                _enum("window_count", ["auto", "match_inputs"], display_name="Window Count", default="match_inputs",
+                      optional=True,
+                      tooltip="match_inputs uses exactly one render window per connected Tela Window entry."),
+                _enum("reference_selection", ["mentioned", "connected"], display_name="Reference Selection",
+                      default="mentioned", optional=True,
+                      tooltip="mentioned sends only references used by the window prompts."),
+                _enum("audio_mode", ["generate", "none", "forced"], display_name="Audio Mode", default="generate",
+                      optional=True,
+                      tooltip="Generate audio, render without native audio, or condition on one existing soundtrack."),
+                _enum("output_mode", ["images", "video", "auto"], display_name="Output Mode", default="auto",
+                      optional=True,
+                      tooltip="auto uses Video output when Video is connected, otherwise Images. Video streams RGB to an H.264 file."),
+                io.Float.Input("vram_limit_gb", display_name="VRAM Budget (GB)", default=0.0, min=0, max=1024, step=0.25,
+                               optional=True,
+                               tooltip="0 uses available VRAM. Positive values cap the render's VRAM budget."),
+                io.Float.Input("ram_budget_gb", display_name="RAM Budget (GB)", default=0.0, min=0, max=1024, step=0.25,
+                               optional=True,
+                               tooltip="Tela's native RAM budget. 0 uses the engine default."),
+                io.Float.Input("video_vram_reserve_gb", display_name="VRAM Reserve (GB)", default=0.0, min=0, max=1024,
+                               step=0.25, optional=True),
+                io.Float.Input("video_ram_reserve_gb", display_name="RAM Reserve (GB)", default=0.0, min=0, max=1024,
+                               step=0.25, optional=True),
+                io.Float.Input("cfg", display_name="CFG", default=1.0, min=1, max=100, step=0.1, optional=True,
+                               tooltip="Classifier-free guidance. Values above 1 require a single sampling window."),
+                io.String.Input("negative_prompt", display_name="Negative Prompt", optional=True, force_input=True,
+                                tooltip="Optional negative prompt string. Used when CFG is greater than 1."),
+                io.Float.Input("video_shift", display_name="Video Shift", default=12.0, min=0.1, max=40, step=0.1, optional=True),
+                io.Float.Input("audio_shift", display_name="Audio Shift", default=3.0, min=0.1, max=40, step=0.1, optional=True,
+                               tooltip="Audio clock shift, including when Custom Sigmas are supplied."),
+                io.Boolean.Input("swiglu_quant", display_name="SwiGLU Quant", default=False, optional=True,
+                                 tooltip="Fused SwiGLU activation quantization (Tela 0.5.19+). Disabled by default for finer skin/grain texture on INT8 checkpoints."),
+                io.Boolean.Input("spark_reblock_reuse", display_name="Spark Reblock Reuse", default=True, optional=True,
+                                 tooltip="Reuse the previous sparse step's block ordering under Spark attention (Tela 0.5.20+). Disable on few-step distilled runs to recompute each step."),
+                _plato_keys("plato_key", "Plato Key", advanced=False),
+                io.Float.Input("keyframe_until", display_name="Keyframe Until", default=0.0, min=0, max=1, step=0.01,
+                               optional=True,
+                               tooltip="0 keeps keyframes throughout. Otherwise releases them below this sigma."),
+                io.String.Input("prompt_only_refs", display_name="Prompt-Only Refs", default="", optional=True,
+                                tooltip="Comma-separated image/video refs sent only to the prompt encoder, skipping Video VAE & DiT ref tokens (Tela 0.5.20+), e.g. 全局图像 1, <Video 1>, or s0,g0."),
+                io.Boolean.Input("use_guide_audio", display_name="Use Reference Video Audio", default=False, optional=True),
+                io.String.Input("audio_lock_window", display_name="Audio Lock Window", default="", optional=True,
+                                tooltip="Partial dialogue lock window in Forced Audio Mode (Tela 0.5.19+), e.g. 0.4s-2.8s or 400ms-2800ms."),
+                io.Boolean.Input("resume_groups", display_name="Resume Groups", default=False, optional=True,
+                                 tooltip="Keep verified groups after interruption. Reuse requires matching settings and seed."),
+                io.Boolean.Input("retry_group_oom", display_name="Retry Group OOM", default=True, optional=True,
+                                 tooltip="Retry a confirmed memory failure once with lower resource use and the same window layout."),
+            ],
+            outputs=[ADVANCED_OPTIONS.Output("advanced_options", display_name="Advanced Options")],
+        )
+
+    @classmethod
+    def fingerprint_inputs(cls, plato_key=NONE, **_inputs):
+        if not plato_key or plato_key == NONE:
+            return ()
+        if not isinstance(plato_key, str):
+            return float("nan")
+        try:
+            stat = backend.plato_key_path(plato_key).stat()
+        except (OSError, ValueError):
+            return float("nan")
+        return (plato_key, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+
+    @classmethod
+    def execute(cls, native_sampler="euler", window_count="match_inputs", reference_selection="mentioned",
+                audio_mode="generate", output_mode="auto", vram_limit_gb=0.0, ram_budget_gb=0.0,
+                video_vram_reserve_gb=0.0, video_ram_reserve_gb=0.0, cfg=1.0, negative_prompt=None,
+                video_shift=12.0, audio_shift=3.0, swiglu_quant=False, spark_reblock_reuse=True,
+                plato_key=NONE, keyframe_until=0.0, prompt_only_refs="", use_guide_audio=False,
+                audio_lock_window="", resume_groups=False, retry_group_oom=True):
+        sampling.sampler_name(native_sampler)
+        if window_count not in ("auto", "match_inputs"):
+            raise ValueError("Invalid Window Count setting. Choose auto or match_inputs.")
+        if reference_selection not in ("connected", "mentioned"):
+            raise ValueError("Choose Connected or Mentioned for Reference Selection.")
+        if audio_mode not in ("generate", "none", "forced"):
+            raise ValueError("Choose generate, none, or forced for Audio Mode.")
+        if output_mode not in ("images", "video", "auto"):
+            raise ValueError("Unknown Tela output mode.")
+        for value in (vram_limit_gb, ram_budget_gb, video_vram_reserve_gb, video_ram_reserve_gb):
+            sampling.gb_to_mib(0 if value is None else value)
+        if not (0.1 <= video_shift <= 40 and 0.1 <= audio_shift <= 40):
+            raise ValueError("Video Shift and Audio Shift must be in [0.1, 40].")
+        negative_prompt = "" if negative_prompt is None else negative_prompt
+        if not 1 <= cfg <= 100 or "\x00" in negative_prompt:
+            raise ValueError("CFG must be in [1, 100] and Negative Prompt cannot contain NUL bytes.")
+        if not 0 <= keyframe_until <= 1:
+            raise ValueError("Keyframe Until must be in [0, 1].")
+        return io.NodeOutput({
+            "_kind": "advanced",
+            "native_sampler": native_sampler,
+            "window_count": window_count,
+            "reference_selection": reference_selection,
+            "audio_mode": audio_mode,
+            "output_mode": output_mode,
+            "vram_limit_gb": 0.0 if vram_limit_gb is None else vram_limit_gb,
+            "ram_budget_gb": ram_budget_gb,
+            "video_vram_reserve_gb": video_vram_reserve_gb,
+            "video_ram_reserve_gb": video_ram_reserve_gb,
+            "cfg": cfg,
+            "negative_prompt": negative_prompt,
+            "video_shift": video_shift,
+            "audio_shift": audio_shift,
+            "swiglu_quant": bool(swiglu_quant),
+            "spark_reblock_reuse": bool(spark_reblock_reuse),
+            "plato_key": plato_key,
+            "keyframe_until": keyframe_until,
+            "prompt_only_refs": prompt_only_refs,
+            "use_guide_audio": bool(use_guide_audio),
+            "audio_lock_window": audio_lock_window,
+            "resume_groups": bool(resume_groups),
+            "retry_group_oom": bool(retry_group_oom),
+        })
+
+
 class TelaEngineManager(io.ComfyNode):
     @classmethod
     def define_schema(cls):
         return io.Schema(
             node_id=ENGINE_ID, display_name="Tela Engine Manager", category="Tela/H3",
-            description="Check, install, or configure a manually downloaded Tela engine binary.",
+            description="Inspect host CUDA compatibility, download official Tela releases with pause/resume, switch versions, or load a local archive.",
             is_output_node=True, inputs=[],
         )
 
@@ -360,6 +516,75 @@ def _ports(input_id, prefix, item, count, label, *, minimum=0, optional=True):
     )
 
 
+class TelaRelayVSR(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="ComfyTelaRelayVSR", display_name="Tela RelayVSR", category="Tela/Upscaling",
+            description="Native RelayVSR for one image or a video. Use the output matching the input type.",
+            inputs=[
+                io.MultiType.Input("source", [io.Video, io.Image]),
+                _enum("scale", ["x2", "x4"], default="x2"),
+                _enum("model", ["auto", *backend.relay_choices()], default="auto", display_name="RelayVSR Model"),
+                _enum("flash_vae", ["auto", *backend.relay_choices(True)], default="auto", display_name="Flash VAE"),
+                io.Float.Input("detail", default=1.0, min=0, max=1, step=0.05),
+                io.Int.Input("interval", default=15, min=1, max=120, tooltip="Keyframe stride in frames."),
+                io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff),
+                _enum("quant", ["auto", "int8", "bf16"], default="auto", advanced=True),
+                io.Int.Input("chunk_frames", default=61, min=2, max=1024, advanced=True,
+                             tooltip="Maximum frames per call, including one shared frame. Lower this to save memory."),
+                io.Float.Input("vram_budget_gb", default=0, min=0, max=1024, step=0.5, advanced=True,
+                               display_name="VRAM Budget (GB)", tooltip="0 uses available VRAM minus 512 MiB."),
+            ],
+            outputs=[io.Video.Output("video"), io.Image.Output("image")], not_idempotent=True,
+        )
+
+    @classmethod
+    def execute(cls, source, scale="x2", model="auto", flash_vae="auto", detail=1.0, interval=15, seed=0,
+                quant="auto", chunk_frames=61, vram_budget_gb=0):
+        if scale not in ("x2", "x4") or quant not in ("auto", "int8", "bf16"):
+            raise ValueError("Invalid RelayVSR scale or quantization.")
+        if not (0 <= detail <= 1 and 1 <= interval <= 120 and 2 <= chunk_frames <= 1024
+                and 0 <= seed < 2**64):
+            raise ValueError("Invalid RelayVSR detail, interval, chunk size or seed.")
+        limit = sampling.gb_to_mib(vram_budget_gb)
+        checkpoint = backend.relay_path(model, scale)
+        vae = backend.relay_path(flash_vae, scale, vae=True)
+        device = backend.cuda_device()
+        model_management.throw_exception_if_processing_interrupted()
+        model_management.free_memory(1e30, model_management.get_torch_device())
+        model_management.soft_empty_cache()
+        engine, resources = runtime.ensure(device)
+        minimum = 20 if scale == "x4" else 19
+        if (runtime._supported_patch(engine.version) or 0) < minimum:
+            raise ValueError(f"RelayVSR {scale} requires Tela 0.5.{minimum} or later.")
+        vram = resources["vram_mib"] - 512
+        if vram <= 0:
+            raise RuntimeError("Insufficient free VRAM for RelayVSR after the 512 MiB reserve.")
+        temp = Path(folder_paths.get_temp_directory()).resolve()
+        temp.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="tela-relay-", dir=temp) as tmp:
+            directory = Path(tmp).resolve()
+            media = backend.relay_source(source, directory)
+            factor = int(scale[1])
+            ram = min(resources["ram_mib"], system_memory.virtual_memory_available() // sampling.MIB)
+            chunk = sampling.relay_chunk_frames(media, factor, chunk_frames, interval, ram)
+            if "video" in media:
+                codec = media["audio_codec"]
+                video_io.check_tools(audio=bool(codec and (codec != "aac" or media["trim"])))
+                width, height = media["width"] * factor, media["height"] * factor
+                size = video_io.disk_estimate(media["frames"], 1, width, height, 48000, anchor=False, fps=media["fps"])
+                video_io.check_volumes([("RelayVSR", directory, size)])
+            options = [
+                f"upscaler={checkpoint}:{scale}:vae={vae}:detail={detail:g}:interval={interval}:quant={quant}:seed={seed}",
+                f"device={device}", f"vram-budget={min(limit or vram, vram)}mb",
+            ]
+            job = dict(media, library=str(engine.library), options=options, device=device, seed=seed,
+                       relayvsr=True, scale=factor, chunk_frames=chunk, preview_frames=0)
+            backend.run_worker(directory, engine, job, None, lambda event: None)
+            return io.NodeOutput(*backend.relay_output(directory, job))
+
+
 class TelaH3Sampler(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -370,8 +595,6 @@ class TelaH3Sampler(io.ComfyNode):
             hidden=[io.Hidden.unique_id, io.Hidden.dynprompt],
             inputs=[
                 _models("checkpoint", "diffusion_models", "", "Model"),
-                LORAS.Input("loras", display_name="LoRAs", optional=True,
-                            tooltip="Connect Tela LoRA Loader to apply one or more LoRAs in order."),
                 _models("text_encoder", "text_encoders", "qwen3vl_32b_minimax_h3_int8_convrot.safetensors", "Text Encoder"),
                 _models("video_vae", "vae", "minimax_h3_video_vae_int8_convrot.safetensors", "Video VAE"),
                 _models("audio_vae", "vae", "minimax_h3_audio_vae_fp32.safetensors", "Audio VAE"),
@@ -380,76 +603,70 @@ class TelaH3Sampler(io.ComfyNode):
                 io.Int.Input("height", display_name="Height", default=544, min=32, max=4096, step=32,
                              tooltip="Output video height (divisible by 32)."),
                 _ports("windows", "window_", WINDOWS.Input("window"), 32, "Windows", minimum=1, optional=False),
-                io.Combo.Input("native_sampler", options=list(sampling.SAMPLERS), display_name="Sampler", default="euler",
-                               optional=True, socketless=True,
-                               tooltip="Choose a Tela sampler. A connected Legacy Sampler takes precedence."),
                 _enum("attention", ["auto", "dense", "spark"], display_name="Attention", default="auto", optional=True),
-                _enum("window_count", ["auto", "match_inputs"], display_name="Window Count", default="auto", optional=True,
-                      tooltip="match_inputs uses exactly one render window per connected Tela Window entry."),
                 _enum("scheduler", list(SCHEDULERS), display_name="Scheduler", default="tela", optional=True,
                       tooltip="tela uses the native schedule. Connected Custom Sigmas take precedence."),
-                _enum("ref_image_size", ["auto", "match", "max"], display_name="Ref Image Size", default="auto",
-                      optional=True, advanced=True,
-                      tooltip="auto uses Tela's native default size; match matches the output video pixel budget; max preserves full resolution."),
+                _enum("ref_image_size", ["auto", "match", "max"], display_name="Ref Image Size",
+                      default="auto", optional=True,
+                      tooltip="auto uses Tela's native default size; match matches the output video pixel budget; max caps the short edge at 2048 px without enlarging smaller images."),
+                _enum("execution_mode", ["native", "grouped"], display_name="Execution Mode", default="native",
+                      optional=True,
+                      tooltip="Grouped is experimental. Separate renders can change motion and audio at cuts."),
+                io.Int.Input("group_size", display_name="Windows Per Group", default=6, min=0, max=212,
+                             optional=True,
+                             tooltip="Upper bound. 0 fits as many windows as the budgets allow."),
+                _enum("continuation", ["independent", "anchor", "overlap_video"], display_name="Group Continuation",
+                      default="overlap_video", optional=True,
+                      tooltip="Anchor takes the next group's first frame from the overlap. Overlap Video guides its first window with the overlap clip."),
+                io.Boolean.Input("return_latent", display_name="Return Latent (Video)", default=False, optional=True),
+                io.Boolean.Input("archive_latents", display_name="Archive Latents (Video)", default=False, optional=True,
+                                 tooltip="Keep the pre-upscale video and full H3 latent per render in output/tela_latents. Includes group overlaps."),
+                io.Int.Input("seed", display_name="Seed", default=1, min=0, max=0xFFFFFFFFFFFFFFFF, control_after_generate=True),
+                io.Int.Input("steps", display_name="Steps", default=25, min=1, max=100),
                 io.Image.Input("first_frame", display_name="First Frame", optional=True),
                 io.Image.Input("last_frame", display_name="Last Frame", optional=True),
                 _ports("reference_images", "ref_image_", io.Image.Input("reference"), 9, "Reference Images"),
                 _ports("reference_videos", "ref_video_", io.MultiType.Input("reference", [io.Video, io.Image]), 3, "Reference Videos"),
                 _ports("reference_audios", "ref_audio_", io.Audio.Input("reference"), 3, "Reference Audio"),
-                _enum("reference_selection", ["mentioned", "connected"], display_name="Reference Selection",
-                      default="mentioned", optional=True, tooltip="mentioned sends only references used by the window prompts."),
                 io.Audio.Input("source_audio", display_name="Output Soundtrack", optional=True),
-                io.Int.Input("seed", display_name="Seed", default=1, min=0, max=0xFFFFFFFFFFFFFFFF, control_after_generate=True),
-                io.Int.Input("steps", display_name="Steps", default=25, min=1, max=100),
                 io.MultiType.Input("sampler", [io.Sampler, io.String], display_name="Legacy Sampler", optional=True,
-                                   advanced=True, tooltip="Existing connections override the built-in Sampler setting."),
-                io.Sigmas.Input("sigmas", display_name="Custom Sigmas", optional=True, tooltip="Overrides steps."),
-                io.Float.Input("video_shift", display_name="Video Shift", default=12, min=0.1, max=40, step=0.1, optional=True, advanced=True),
-                io.Float.Input("audio_shift", display_name="Audio Shift", default=3, min=0.1, max=40, step=0.1,
-                               optional=True, advanced=True, tooltip="Audio clock shift, including when Custom Sigmas are supplied."),
-                io.Float.Input("vram_limit_gb", display_name="VRAM Budget (GB)", default=0, min=0, max=1024, step=0.25, optional=True,
-                               tooltip="0 uses available VRAM. Positive values cap the render's VRAM budget."),
-                io.Float.Input("ram_budget_gb", display_name="RAM Budget (GB)", default=0, min=0, max=1024, step=0.25,
-                               optional=True, tooltip="Tela's native RAM budget. 0 uses the engine default."),
-                io.Boolean.Input("use_guide_audio", display_name="Use Reference Video Audio", default=False, optional=True, advanced=True),
-                _enum("audio_mode", ["generate", "none", "forced"], display_name="Audio Mode", default="generate",
-                      optional=True, tooltip="Generate audio, render without native audio, or condition on one existing soundtrack."),
-                io.Float.Input("cfg", display_name="CFG", default=1, min=1, max=100, step=0.1, optional=True, advanced=True,
-                               tooltip="Classifier-free guidance. Values above 1 require a single sampling window."),
-                io.Float.Input("keyframe_until", display_name="Keyframe Until", default=0, min=0, max=1, step=0.01,
-                               optional=True, advanced=True, tooltip="0 keeps keyframes throughout. Otherwise releases them below this sigma."),
-                io.String.Input("negative_prompt", display_name="Negative Prompt", default="", multiline=True, optional=True,
-                                advanced=True, tooltip="Used when CFG is greater than 1."),
-                io.Boolean.Input("swiglu_quant", display_name="SwiGLU Quant", default=True, optional=True, advanced=True,
-                                 tooltip="Fused SwiGLU activation quantization (Tela 0.5.19+). Disable for finer skin/grain texture on INT8 checkpoints."),
-                io.String.Input("audio_lock_window", display_name="Audio Lock Window", default="", optional=True, advanced=True,
-                                tooltip="Partial dialogue lock window in Forced Audio Mode (Tela 0.5.19+), e.g. 0.4s-2.8s or 400ms-2800ms."),
-                _plato_keys("plato_key", "Plato Key"),
+                                   tooltip="Overrides the Sampler selected in Tela Advanced Options (defaults to euler)."),
+                io.Sigmas.Input("sigmas", display_name="Custom Sigmas", optional=True,
+                                tooltip="Overrides Steps and Scheduler."),
+                LORAS.Input("loras", display_name="LoRAs", optional=True,
+                            tooltip="Connect Tela LoRA Loader to apply one or more LoRAs in order."),
                 DIALS.Input("dials", display_name="Dials", optional=True,
                             tooltip="Connect Tela Dial Loader to apply training-free steering vectors (Tela 0.5.20+)."),
                 CONTROLNET.Input("controlnet", display_name="ControlNet", optional=True,
                                  tooltip="Connect Tela ControlNet for depth/pose/Canny structure control (Tela 0.5.20+, single window)."),
-                io.Boolean.Input("spark_reblock_reuse", display_name="Spark Reblock Reuse", default=True, optional=True,
-                                 advanced=True,
-                                 tooltip="Reuse the previous sparse step's block ordering under Spark attention (Tela 0.5.20+). Disable on few-step distilled runs to recompute each step."),
-                io.String.Input("prompt_only_refs", display_name="Prompt-Only Refs", default="", optional=True,
-                                advanced=True,
-                                tooltip="Comma-separated image/video refs sent only to the prompt encoder, skipping Video VAE & DiT ref tokens (Tela 0.5.20+), e.g. 全局图像 1, <Video 1>, or s0,g0."),
+                ADVANCED_OPTIONS.Input("advanced_options", display_name="Advanced Options", optional=True,
+                                       tooltip="Optional Tela Advanced Options overriding defaults (sampler, window count, reference selection, audio/output mode, VRAM/RAM budgets, CFG, negative prompt, shifts, quantization, Plato Key, keyframe release, prompt-only refs, and group retry/resume)."),
             ],
             outputs=[
                 io.Latent.Output("video_latent", display_name="Video Latent"),
                 io.Audio.Output("audio", display_name="Audio"),
                 io.Image.Output("images", display_name="Images"),
                 LIVE_PREVIEW.Output("preview", display_name="Live Preview"),
+                io.Video.Output("video", display_name="Video"),
+                STATUS.Output("status", display_name="Render Info"),
             ],
         )
 
     @classmethod
     def fingerprint_inputs(cls, **inputs):
+        adv_opts = inputs.get("advanced_options")
+        if adv_opts is not None and not isinstance(adv_opts, dict):
+            return float("nan")
+        # Auto and on-demand file outputs depend on downstream links, which
+        # are not part of ComfyUI's upstream cache key.
+        output_mode = (adv_opts or {}).get("output_mode", inputs.get("output_mode", "auto"))
+        if output_mode != "images":
+            return float("nan")
+        audio_mode = (adv_opts or {}).get("audio_mode", inputs.get("audio_mode", "generate"))
         paths = []
         for category, field in (("diffusion_models", "checkpoint"), ("text_encoders", "text_encoder"),
                                 ("vae", "video_vae"), ("vae", "audio_vae")):
-            if field == "audio_vae" and inputs.get("audio_mode") == "none":
+            if field == "audio_vae" and audio_mode == "none":
                 continue
             value = inputs.get(field)
             if not isinstance(value, str):
@@ -460,7 +677,7 @@ class TelaH3Sampler(io.ComfyNode):
             except (OSError, ValueError):
                 return float("nan")
             paths.append((stat.st_mtime_ns, stat.st_size, stat.st_ino))
-        plato = inputs.get("plato_key")
+        plato = (adv_opts or {}).get("plato_key", inputs.get("plato_key"))
         if plato and plato != NONE:
             if not isinstance(plato, str):
                 return float("nan")
@@ -473,13 +690,43 @@ class TelaH3Sampler(io.ComfyNode):
 
     @classmethod
     def execute(cls, checkpoint, text_encoder, video_vae, audio_vae, width, height, windows, seed, steps, sampler=None,
-                loras=None, window_count="auto", sigmas=None, first_frame=None, last_frame=None, reference_images=None,
+                loras=None, window_count="match_inputs", sigmas=None, first_frame=None, last_frame=None, reference_images=None,
                 reference_videos=None, reference_audios=None, source_audio=None, video_shift=12, attention="auto",
                 vram_limit_gb=0, use_guide_audio=False,
                 scheduler="tela", reference_selection="mentioned", ref_image_size="auto", ram_budget_gb=0,
-                audio_mode="generate", cfg=1.0, negative_prompt="", audio_shift=3.0, keyframe_until=0,
-                native_sampler="euler", swiglu_quant=True, audio_lock_window="", plato_key=NONE,
-                dials=None, controlnet=None, spark_reblock_reuse=True, prompt_only_refs=""):
+                audio_mode="generate", cfg=1.0, negative_prompt=None, audio_shift=3.0, keyframe_until=0,
+                native_sampler="euler", swiglu_quant=False, audio_lock_window="", plato_key=NONE,
+                dials=None, controlnet=None, spark_reblock_reuse=True, prompt_only_refs="",
+                output_mode="auto", execution_mode="native", group_size=6, continuation="overlap_video",
+                resume_groups=False, return_latent=False, video_vram_reserve_gb=0.0, video_ram_reserve_gb=0.0, retry_group_oom=True,
+                archive_latents=False, advanced_options=None):
+        adv_opts = _unpack_options(advanced_options, "advanced", "Tela Advanced Options")
+        if adv_opts:
+            native_sampler = adv_opts.get("native_sampler", native_sampler)
+            window_count = adv_opts.get("window_count", window_count)
+            reference_selection = adv_opts.get("reference_selection", reference_selection)
+            audio_mode = adv_opts.get("audio_mode", audio_mode)
+            output_mode = adv_opts.get("output_mode", output_mode)
+            vram_limit_gb = adv_opts.get("vram_limit_gb", vram_limit_gb)
+            ram_budget_gb = adv_opts.get("ram_budget_gb", ram_budget_gb)
+            video_vram_reserve_gb = adv_opts.get("video_vram_reserve_gb", video_vram_reserve_gb)
+            video_ram_reserve_gb = adv_opts.get("video_ram_reserve_gb", video_ram_reserve_gb)
+            cfg = adv_opts.get("cfg", cfg)
+            negative_prompt = adv_opts.get("negative_prompt", negative_prompt)
+            video_shift = adv_opts.get("video_shift", video_shift)
+            audio_shift = adv_opts.get("audio_shift", audio_shift)
+            swiglu_quant = adv_opts.get("swiglu_quant", swiglu_quant)
+            spark_reblock_reuse = adv_opts.get("spark_reblock_reuse", spark_reblock_reuse)
+            plato_key = adv_opts.get("plato_key", plato_key)
+            keyframe_until = adv_opts.get("keyframe_until", keyframe_until)
+            prompt_only_refs = adv_opts.get("prompt_only_refs", prompt_only_refs)
+            use_guide_audio = adv_opts.get("use_guide_audio", use_guide_audio)
+            audio_lock_window = adv_opts.get("audio_lock_window", audio_lock_window)
+            resume_groups = adv_opts.get("resume_groups", resume_groups)
+            retry_group_oom = adv_opts.get("retry_group_oom", retry_group_oom)
+        negative_prompt = "" if negative_prompt is None else negative_prompt
+        if not 0 <= int(group_size) <= 212:
+            raise ValueError("Windows Per Group must be in [0, 212].")
         server = PromptServer.instance
         client = server.client_id
         unique_id = cls.hidden.unique_id
@@ -513,6 +760,26 @@ class TelaH3Sampler(io.ComfyNode):
 
         report({"phase": "start", "checkpoint": checkpoint})
         try:
+            nodes = _prompt_node_map(cls.hidden.dynprompt)
+            slots = {slot for node in nodes.values() for link in (node.get("inputs") or {}).values()
+                     for src, slot in [_resolve_preview_source(nodes, link)] if src == str(unique_id)}
+            if output_mode not in ("images", "video", "auto") or execution_mode not in ("native", "grouped"):
+                raise ValueError("Unknown Tela output or execution mode.")
+            file_output = output_mode == "video" or (output_mode == "auto" and "4" in slots)
+            grouped = execution_mode == "grouped"
+            if archive_latents and not file_output:
+                raise ValueError("Archive Latents requires Video output. For Images, connect Video Latent to Save Latent.")
+            if (file_output and "2" in slots) or (not file_output and "4" in slots):
+                raise ValueError("Choose Images or Video and disconnect the unused output. Both cannot be requested together.")
+            if file_output and "0" in slots and not return_latent:
+                raise ValueError("Enable Return Latent for native Video or disconnect Video Latent.")
+            if grouped and (not file_output or return_latent or continuation not in ("independent", "anchor", "overlap_video")):
+                raise ValueError("Grouped requires Video output without Return Latent and a valid continuation mode.")
+            if file_output:
+                from comfy_api.latest import InputImpl
+                if not hasattr(InputImpl, "VideoFromFile"):
+                    raise RuntimeError("Update ComfyUI to use VideoFromFile.")
+                video_io.check_tools(audio=source_audio is not None or audio_mode != "none")
             model = backend.model_path("diffusion_models", checkpoint)
             report_quant = headers.inspect(model)
             if isinstance(windows, dict):
@@ -553,7 +820,7 @@ class TelaH3Sampler(io.ComfyNode):
                 raise ValueError("Seed is outside the unsigned 64-bit range.")
             vram_limit, ram_budget = map(
                 sampling.gb_to_mib, (0 if vram_limit_gb is None else vram_limit_gb, ram_budget_gb))
-            vram_reserve, ram_reserve = 512, 2048
+            vram_reserve, ram_reserve = map(sampling.gb_to_mib, (video_vram_reserve_gb, video_ram_reserve_gb))
             text = backend.model_path("text_encoders", text_encoder)
             plato_path = backend.plato_key_path(plato_key) if plato_key and plato_key != NONE else None
             vae = backend.model_path("vae", video_vae)
@@ -576,11 +843,23 @@ class TelaH3Sampler(io.ComfyNode):
             if window_count == "match_inputs" or scoped:
                 exact_count = len(entries)
             window_frames = window_frames or 90
-            frames = sampling.total_frames_for_windows(len(entries), window_frames, window_overlap)
+            if grouped:
+                if controlnet is not None or cfg > 1 or keyframe_until:
+                    raise ValueError("Grouped requires CFG 1, no ControlNet and Keyframe Until 0.")
+                if (any(len(e) > 8 and e[8] for e in entries)
+                        or not any("||" in text for text in window_prompts)):
+                    exact_count = len(entries)
+                if len(entries) == 1 and continuation == "overlap_video":
+                    raise ValueError("Overlap Video requires explicit Tela Windows for overlap planning.")
+            frames = sampling.total_frames_for_windows(len(entries), window_frames, window_overlap, grouped=grouped)
             audio_lock = sampling.parse_audio_lock_window(audio_lock_window, duration_ms=frames * 1000.0 / sampling.FPS)
             if audio_lock is not None and audio_mode != "forced":
                 raise ValueError("Audio Lock Window requires Audio Mode set to forced.")
             parts = sampling.prompt_parts(window_prompts, strict=exact_count is not None)
+            if grouped and len(entries) == 1 and len(parts) == 1:
+                raise ValueError("Grouped requires multiple windows or a multi-part prompt.")
+            if grouped and len(entries) > 1 and len(parts) > len(entries):
+                raise ValueError("Grouped needs at least one window per prompt segment.")
             if scheduler not in SCHEDULERS:
                 raise ValueError("Unknown Scheduler. Choose Tela or one of the listed ComfyUI schedules.")
             custom_sigmas = sigmas is not None
@@ -624,10 +903,11 @@ class TelaH3Sampler(io.ComfyNode):
             for video, label, scope in videos:
                 named_audio = any(f"{label}.audio" in aliases for index, aliases in enumerate(aliases_by_window)
                                   if scope in (None, index))
-                components = backend.unpack_video(video) if (
-                    audio_mode != "none" and use_guide_audio and not external_guide_audio
-                    and (audio_mode == "forced" or all_guide_audio or named_audio)) else None
-                guides.append(((video, components, None, components[2] if components else None), scope))
+                components = sound = None
+                if (audio_mode != "none" and use_guide_audio and not external_guide_audio
+                        and (audio_mode == "forced" or all_guide_audio or named_audio)):
+                    components, sound = backend.guide_sound(video, file_output)
+                guides.append(((video, components, None, sound), scope))
             if external_guide_audio:
                 guide, scope = guides[0]
                 sound, name, _ = audio_refs.pop()
@@ -655,9 +935,24 @@ class TelaH3Sampler(io.ComfyNode):
             report({"phase": "references", "windows": reference_view()})
             parts = sampling.resolve_reference_prompts(parts, manifest)
             mapping = None
+            dropped_references = {}
             if reference_selection == "mentioned":
+                connected_counts = (len(pictures), len(guides), len(audio_refs))
                 pictures, guides, audio_refs, parts, mapping = sampling.select_references(
                     parts, manifest, pictures, guides, audio_refs, forced_audio=audio_mode == "forced", native_anchors=True)
+                for kind, before, after in (
+                    ("image", connected_counts[0], len(pictures)),
+                    ("video", connected_counts[1], len(guides)),
+                    ("audio", connected_counts[2], len(audio_refs)),
+                ):
+                    if before > after:
+                        dropped_references[kind] = before - after
+                if dropped_references:
+                    skipped = ", ".join(f"{count} {kind}" for kind, count in dropped_references.items())
+                    report({"phase": "warning", "message": (
+                        f"Skipped {skipped} connected reference(s) because Reference Selection is 'mentioned' and they were not "
+                        "referenced in the prompt (insert them with @ in Tela Window, or switch Reference Selection to 'connected' in Tela Advanced Options)."
+                    )})
                 for item in manifest:
                     item["submitted_tag"] = mapping.get(item["tag"])
                 report({"phase": "references", "windows": reference_view()})
@@ -673,50 +968,73 @@ class TelaH3Sampler(io.ComfyNode):
             if len(guides) > 16 or len(audio_refs) > 16:
                 raise ValueError("Tela accepts up to 16 reference videos and 16 independent audio tracks per render. Use Mentioned or remove some references.")
             guides = [
-                (backend.video_components(components if components is not None else backend.unpack_video(video),
-                                          frames, backend.audio_tensor(sound) if sound is not None else None), scope)
+                (backend.prepare_guide(video, components, frames,
+                                       backend.audio_tensor(sound) if sound is not None else None, file_output), scope)
                 for (video, components, _, sound), scope in guides
             ]
             audio_scopes = [scope for _, _, scope in audio_refs]
             audio_refs = [backend.audio_tensor(sound) for sound, _, _ in audio_refs]
             if audio_mode == "forced":
                 guide_tracks = sum(guide[3] is not None for guide, _ in guides)
+                if grouped and (guide_tracks or audio_scopes != [None]):
+                    raise ValueError("Grouped forced audio requires one global standalone reference audio.")
                 if len(audio_refs) + guide_tracks != 1 or (guide_tracks and len(guides) != 1):
                     raise ValueError("Forced Audio Mode needs one reference audio track, or one reference video with an enabled soundtrack.")
             mode = sampling.reference_mode(first_frame is not None or bool(frame_pins), last_frame is not None, bool(pictures),
                                            bool(guides), bool(audio_refs), capability)
-            report({"phase": "mode", "mode": mode, "capability": capability})
+            report({
+                "phase": "mode", "mode": mode, "capability": capability,
+                "controlnet": controlnet is not None, "audio_mode": audio_mode,
+                "reference_selection": reference_selection, "dropped_references": dropped_references,
+            })
             notes = sampling.reference_limit_notes(pictures, guides, audio_refs, frames / sampling.FPS,
                                                    len(pins) if mode == "Hybrid" else 0)
             if notes:
                 report({"phase": "warning", "message": "Outside MiniMax's published Ref2VA reference limits. " + " | ".join(notes)})
             fixed = backend.audio_tensor(source_audio) if source_audio is not None else None
             media_bytes = sum(image.numel() * image.element_size() for image, _, _ in pictures)
+            if file_output and "1" in slots and (fixed is not None or audio_mode != "none"):
+                # The optional ComfyUI AUDIO tensor spans the global timeline.
+                rate = fixed[1] if fixed else 48000
+                media_bytes += round(frames * rate / sampling.FPS) * 2 * 4
             audio_lengths = [wave.shape[-1] / rate for wave, rate in audio_refs]
             guide_audio_lengths = []
             media_bytes += sum(wave.numel() * wave.element_size() for wave, _ in audio_refs)
             if fixed is not None:
                 media_bytes += fixed[0].numel() * fixed[0].element_size()
+            if file_output and client is not None and preview_cfg["preview_frames"]:
+                media_bytes += backend.PreviewEncoder.max_snapshot_bytes * (PREVIEW_HISTORY_LIMIT + 1)
+            if grouped and continuation == "anchor":
+                media_bytes += width * height * 3
             for image in (first, last):
                 if image is not None:
                     media_bytes += image.numel() * image.element_size()
-            for (image, _, _, sound), scope in guides:
-                media_bytes += image.numel() * image.element_size()
+            file_guides = []
+            for (image, count, _, sound), scope in guides:
+                if isinstance(image, backend.FileGuide):
+                    file_guides.append((image.shape[1] * image.shape[2] * 3, count, scope))
+                else:
+                    media_bytes += image.numel() * image.element_size()
                 if sound:
                     wave, rate = sound
                     media_bytes += wave.numel() * wave.element_size()
                     guide_audio_lengths.append((wave.shape[-1] / rate, scope))
             target_mp = (width * height) / sampling.MIB
             picture_sizes = [
-                ((image.shape[0] * image.shape[1]) / sampling.MIB if ref_image_size == "max"
-                 else target_mp if ref_image_size == "match" else 0.0, scope)
+                (sampling.reference_megapixels(ref_image_size, *image.shape[:2], target_mp), scope)
                 for idx, (image, _, scope) in enumerate(pictures)
                 if idx not in prompt_only_sheets
             ]
             picture_sizes.extend((0.0, None) for image in (first, last) if image is not None)
+            if grouped and continuation == "anchor" and first is None:
+                picture_sizes.append((0.0, None))
             guide_sizes = [((image.shape[2], image.shape[1], count), scope)
                            for idx, ((image, count, _, _), scope) in enumerate(guides)
                            if idx not in prompt_only_guides]
+            if grouped and continuation == "overlap_video":
+                overlap_frames = max(a[1] - b[0] for a, b in zip(windows_layout, windows_layout[1:]))
+                guide_sizes.append(((width, height, overlap_frames), None))
+                media_bytes += width * height * 3 * overlap_frames
             tracks = list(zip(audio_lengths, audio_scopes)) + guide_audio_lengths
             reference_loads = tuple(
                 ([size for size, scope in picture_sizes if scope in (None, index)],
@@ -728,6 +1046,7 @@ class TelaH3Sampler(io.ComfyNode):
                 width, height, frames, media_bytes=media_bytes,
                 model_buffer_bytes=sampling.MIB * 1024 + min(sampling.MIB * 2048, text.stat().st_size // 12),
                 reference_loads=reference_loads, with_audio=audio_mode != "none",
+                file_output=file_output, return_latent=return_latent, guide_rgb_sizes=tuple(file_guides),
             )
             device = backend.cuda_device()
             report({"phase": "resources"})
@@ -764,14 +1083,37 @@ class TelaH3Sampler(io.ComfyNode):
                 raise RuntimeError("Tela ControlNet media decoding needs ffmpeg and ffprobe on ComfyUI's PATH.")
             ram_mib = min(resources["ram_mib"], system_memory.virtual_memory_available() // sampling.MIB)
             window_policy = "auto" if len(entries) == 1 and len(parts) > 1 else "single" if window_frames >= frames else "manual"
-            plan = sampling.plan_windows(
-                work, len(parts), (resources["vram_mib"], ram_mib),
-                policy=window_policy,
-                manual_frames=window_frames, overlap=window_overlap, blend=window_blend, vram_limit=vram_limit,
-                vram_reserve=vram_reserve, ram_reserve=ram_reserve,
-                exact_count=exact_count,
-            )
-            if len(plan.windows) > 1:
+            budgets = dict(manual_frames=window_frames, overlap=window_overlap, blend=window_blend,
+                           vram_limit=vram_limit, ram_limit=ram_budget, vram_reserve=vram_reserve, ram_reserve=ram_reserve)
+            available = (resources["vram_mib"], ram_mib)
+            if grouped:
+                if continuation == "anchor" and not resources["has_image_tools"]:
+                    raise RuntimeError("Group anchors require Tela image tools.")
+                if window_policy == "auto":
+                    grid = sampling.plan_windows(work, len(parts), available, fit_one_window=True, **budgets)
+                    windows_layout = grid.windows
+                    budgets["manual_frames"] = grid.window_frames
+                groups = sampling.plan_groups(work, windows_layout, available, group_size=group_size, **budgets)
+                expanded_parts = [parts[min(i, len(parts) - 1)] for i in range(len(windows_layout))]
+                media_groups = [
+                    sampling.group_media(g, frames, expanded_parts, pictures, guides, audio_refs, audio_scopes,
+                                         first, last, frame_pins, prompt_only_sheets, prompt_only_guides,
+                                         audio_mode, audio_lock, capability, continuation)
+                    for g in groups
+                ]
+                if any(m.mode == "FL2VA" for m in media_groups) and not resources["has_image_tools"]:
+                    raise RuntimeError("Grouped first/last frames require ffmpeg and ffprobe.")
+                if continuation == "anchor" and any(m.mode == "Hybrid" for m in media_groups[1:]) and not native_hybrid:
+                    raise ValueError("Anchored groups with references require Tela 0.5.12+ and image tools.")
+                plan = groups[0].plan
+                if len(groups) > 1:
+                    report({"phase": "warning", "message": f"Experimental {continuation} continuation across "
+                            f"{len(groups)} renders. Motion and generated audio may change at cuts."})
+            else:
+                plan = sampling.plan_windows(work, len(parts), available, policy=window_policy,
+                                             exact_count=exact_count, **budgets)
+                groups = [sampling.RenderGroup(0, 0, 0, plan)]
+            if len(plan.windows) > 1 or grouped:
                 if sampler in sampling.HISTORY_SAMPLERS and plan.blend != "pin":
                     raise ValueError(f"{sampler} requires one window or pin blend for multi-window renders.")
                 if cfg > 1:
@@ -781,18 +1123,83 @@ class TelaH3Sampler(io.ComfyNode):
                 if keyframe_until and (first is not None or last is not None or frame_pins):
                     raise ValueError("Keyframe Until above 0 requires one sampling window when keyframes are active.")
             plan_view = plan.display(len(parts))
-            report({"phase": "plan", "plan": plan_view, "engine": resources["version"]})
             temp = Path(folder_paths.get_temp_directory()).resolve()
             temp.mkdir(parents=True, exist_ok=True)
-            if shutil.disk_usage(temp).free < width * height * frames * 3 + media_bytes:
-                raise RuntimeError("Insufficient disk space in the ComfyUI temporary directory for Tela media.")
+            resume_root = None
+            if grouped and resume_groups:
+                system_dir = (folder_paths.get_system_user_directory("tela")
+                              if hasattr(folder_paths, "get_system_user_directory")
+                              else Path(folder_paths.get_user_directory()) / "__tela")
+                resume_root = Path(system_dir).resolve() / "jobs"
+                resume_root.mkdir(parents=True, exist_ok=True)
+            if grouped:
+                peak = max(groups, key=lambda g: g.plan.ram_mib).plan
+                gpu_peak = max(groups, key=lambda g: g.plan.gpu_mib).plan
+                plan_view.update(ram_mib=peak.ram_mib, stages_mib=peak.stages_mib,
+                                 gpu_mib=gpu_peak.gpu_mib, gpu_stages_mib=gpu_peak.gpu_stages_mib)
+                plan_view.update(input_frames=frames, windows=[
+                    {"start": a, "end": b, "overlap": windows_layout[i - 1][1] - a if i else 0, "prompt": min(i + 1, len(parts))}
+                    for i, (a, b) in enumerate(windows_layout)])
+            # Reserve for intermediate and final files, PCM and optional latent.
+            disk = media_bytes + max(sum(size * min(count, g.plan.input_frames) for size, count, scope in file_guides
+                                         if scope is None or g.offset <= scope < g.offset + len(g.plan.windows))
+                                     for g in groups)
+            requirements = []
+            archive_dir = None
+            if file_output:
+                video_disk = video_io.disk_estimate(frames, len(groups), width, height, fixed[1] if fixed else 48000,
+                                                   anchor=grouped and continuation == "anchor")
+                disk += video_disk
+                if archive_latents:
+                    archive_dir = Path(folder_paths.get_output_directory()).resolve() / "tela_latents" / execution
+                    # The recovery store and the published archive coexist until the final rename.
+                    latent_sizes = [(sampling.latent_length(g.plan.input_frames) * (width // 16) * (height // 16) * 24 * 4
+                                     + g.plan.input_frames * 1024 + 65536) for g in groups]
+                    requirements.append(("latent store", resume_root or temp, sum(latent_sizes)))
+                    requirements.append(("latent archive", archive_dir.parent, sum(latent_sizes) + video_disk // 2))
+                    if resume_root and resume_root.stat().st_dev != temp.stat().st_dev:
+                        disk += max(latent_sizes)
+                if grouped and continuation == "overlap_video":
+                    requirements.append(("overlap references", resume_root or temp,
+                                         width * height * 3 * sum(g.skip for g in groups)))
+                if resume_root:
+                    requirements.append(("resume", resume_root, video_disk // 2))
+                    if temp.stat().st_dev == resume_root.stat().st_dev:
+                        disk -= video_disk // 2
+                saves = sum(n.get("class_type") == "SaveVideo" and
+                            _resolve_preview_source(nodes, n.get("inputs", {}).get("video")) == (str(unique_id), "4")
+                            for n in nodes.values())
+                if saves:
+                    requirements.append(("Save Video", folder_paths.get_output_directory(), saves * video_disk // 2))
+                # Tela decides how many weight layers spill at runtime. Report
+                # potential contention without requiring a full extra checkpoint.
+                cache = Path(os.getenv("TELA_CACHE") or Path.home() / ".cache" / "tela")
+                spill = Path(os.getenv("TELA_SPILL_DIR") or cache / "spill")
+                if not spill.is_absolute():
+                    spill = engine.root / spill
+                requirements.append(("weight spill", spill, 0))
+            else:
+                disk += width * height * frames * 3
+            if not file_output or return_latent:
+                disk += sampling.latent_length(frames) * (width // 16) * (height // 16) * 24 * 4
+            requirements.append(("temporary files", temp, disk))
+            volumes = video_io.check_volumes(requirements)
+            if file_output and any("weight spill" in v["labels"] and v["free"] - v["needed"] < model.stat().st_size
+                                   for v in volumes):
+                report({"phase": "warning", "message": "Space left for NVMe spill is below the checkpoint size. "
+                        "Actual weight spill depends on native residency. Check TELA_SPILL_DIR."})
+            plan_view.update(groups=len(groups), output="video" if file_output else "images",
+                             disk_mib=sum(v["needed"] for v in volumes) // sampling.MIB, volumes=volumes)
+            report({"phase": "plan", "plan": plan_view, "engine": resources["version"], "gpu": resources.get("gpu")})
             with tempfile.TemporaryDirectory(prefix="comfy-tela-", dir=temp) as job_dir:
                 directory = Path(job_dir)
-                refs, guide_files, audio_files, extras = backend.write_media(
-                    directory, frames, mode, pictures, guides, audio_refs, first, last,
-                    ref_image_size=ref_image_size, target_megapixels=target_mp,
-                    frame_pins=frame_pins, native_hybrid=native_hybrid,
-                )
+                refs, guide_files, audio_files, extras = [], [], [], []
+                if not grouped:
+                    refs, guide_files, audio_files, extras = backend.write_media(
+                        directory, frames, mode, pictures, guides, audio_refs, first, last,
+                        ref_image_size=ref_image_size, target_megapixels=target_mp,
+                        frame_pins=frame_pins, native_hybrid=native_hybrid,
+                    )
                 options = [
                     f"checkpoint={model.resolve()}", f"text-encoder={text.resolve()}", f"video-vae={vae.resolve()}",
                     f"video-vae-decode={vae.resolve()}",
@@ -812,7 +1219,7 @@ class TelaH3Sampler(io.ComfyNode):
                     options.append("swiglu-quant=off")
                 if not spark_reblock_reuse:
                     options.append("spark-reblock-reuse=off")
-                if prompt_refs_opt:
+                if prompt_refs_opt and not grouped:
                     options.append(f"prompt-refs={prompt_refs_opt}")
                 if active_dials:
                     options.append("dial=none")
@@ -827,31 +1234,128 @@ class TelaH3Sampler(io.ComfyNode):
                     )
                     options.append(f"control={control_file}")
                 if ram_budget:
-                    options.append(f"ram-budget={ram_budget}mb")
+                    options.append(f"ram-budget={plan.host_cap_mib}mb")
                 if keyframe_until:
                     options.append(f"keyframe-until={keyframe_until:g}")
                 if attention != "auto":
                     options.append("spark=on" if attention == "spark" else "spark=off")
                 job = {
-                    "library": str(engine.library), "options": options, "width": width, "height": height, "frames": frames,
+                    "library": str(engine.library), "device": device, "options": options, "width": width, "height": height, "frames": frames,
                     "seed": seed, "sampler": sampler, "prompt": sampling.render_prompt(parts), "pictures": refs, "guides": guide_files,
                     "cfg": cfg, "negative_prompt": negative_prompt if cfg > 1 else "",
                     "audio_refs": audio_files, "preview_frames": preview_cfg["preview_frames"] if client is not None else 0,
                 }
-                result = backend.run_worker(
-                    directory, engine, job, plan, report,
-                    preview_method=preview_cfg["preview_method"],
-                    preview_max_resolution=preview_cfg["max_resolution"],
-                    preview_jpeg_quality=preview_cfg["jpeg_quality"],
-                    preview_taeh3_model=preview_cfg["taeh3_model"],
-                )
-                outputs = backend.outputs(directory, result, frames, fixed, audio_mode=audio_mode)
-            summary = {**result, "mode": mode, "capability": capability, "plan": plan_view, "steps": history,
-                       "engine": resources["version"], "window_references": window_references, "warnings": warnings}
+                preview_options = dict(preview_method=preview_cfg["preview_method"],
+                                       preview_max_resolution=preview_cfg["max_resolution"],
+                                       preview_jpeg_quality=preview_cfg["jpeg_quality"],
+                                       preview_taeh3_model=preview_cfg["taeh3_model"])
+                video = None
+                if not file_output:
+                    result = backend.run_worker(directory, engine, job, plan, report, **preview_options)
+                    outputs = backend.outputs(directory, result, frames, fixed, audio_mode=audio_mode)
+                else:
+                    job["return_latent"] = return_latent
+                    if archive_dir:
+                        job["archive_latents"] = True
+                        job["archive_info"] = dict(engine=engine.version, checkpoint=model.name, video_vae=vae.name,
+                                                   window_frames=plan.window_frames, overlap=plan.overlap,
+                                                   blend=plan.blend, steps=len(sigmas) - 1 if sigmas is not None else steps,
+                                                   fixed_soundtrack=fixed is not None)
+                    target = temp / f"tela-{execution}.mp4"
+                    signature = None
+                    if resume_root:
+                        paths = [model, text, vae, sound_model, plato_path, engine.library,
+                                 *(p for p, *_ in active_loras), *(p for p, *_ in active_dials)]
+                        # Free VRAM and preview clients vary between retries. Only
+                        # render inputs and the actual group grid identify a job.
+                        identity = {k: v for k, v in job.items() if k not in ("options", "preview_frames")}
+                        identity["options"] = [opt for opt in options if not opt.startswith(("vram-budget=", "ram-budget="))]
+                        signature = {
+                            "version": 2, "engine": engine.version, "continuation": continuation,
+                            "media": backend.media_digest(pictures, guides, audio_refs, audio_scopes, first, last,
+                                                          frame_pins, ref_image_size, prompt_refs_opt, fixed),
+                            "models": [(str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in paths if p],
+                            "render": identity, "prompts": parts,
+                            "grid": [(g.offset, g.start, g.skip, g.plan.input_frames) for g in groups],
+                        }
+                    step_base = 0
+
+                    def render_group(index, workdir, settings, prompts):
+                        nonlocal step_base
+                        group = groups[index]
+                        if index:
+                            current = runtime.doctor(engine, device)
+                            free_ram = min(current["ram_mib"], system_memory.virtual_memory_available() // sampling.MIB)
+                            if (current["vram_mib"] - vram_reserve < group.plan.gpu_mib
+                                    or free_ram - ram_reserve < group.plan.ram_mib):
+                                raise RuntimeError(f"Resources dropped below the preflight estimate before group {index + 1}.")
+                            cap = min(group.plan.vram_cap_mib, current["vram_mib"] - vram_reserve)
+                            host_cap = min(group.plan.host_cap_mib, free_ram - ram_reserve)
+                            caps = {"vram-budget": f"vram-budget={cap}mb", "ram-budget": f"ram-budget={host_cap}mb"}
+                            settings["options"] = [caps.get(opt.partition("=")[0], opt) for opt in settings["options"]]
+                        report({"phase": "group", "group": index + 1, "groups": len(groups)})
+                        if grouped:
+                            local = media_groups[index]
+                            group_guides, group_audio = backend.group_inputs(local, group, frames)
+                            images, clips, sounds, extra = backend.write_media(
+                                workdir, group.plan.input_frames, local.mode, local.pictures, group_guides,
+                                group_audio, local.first, local.last, ref_image_size=ref_image_size,
+                                target_megapixels=target_mp, frame_pins=local.pins, native_hybrid=native_hybrid)
+                            if "overlap_file" in settings:
+                                clips.append({"file": settings.pop("overlap_file"), "audio": None, "window_mask": 1})
+                            if local.prompt_refs:
+                                extra.append(f"prompt-refs={local.prompt_refs}")
+                            opts = [f"audio={local.audio_mode}" if opt.startswith("audio=") else opt
+                                    for opt in settings["options"]]
+                            settings.update(pictures=images, guides=clips, audio_refs=sounds, options=opts + extra)
+                            prompts = local.prompts
+                        settings["prompt"] = sampling.render_prompt(prompts)
+
+                        def progress(event):
+                            # Worker preview filenames use the original local step number.
+                            event = dict(event)
+                            if "completed" in event:
+                                event["completed"] += step_base
+                            if event.get("window"):
+                                event["window"] += group.offset
+                                event["windows"] = len(plan_view["windows"])
+                            report(event)
+
+                        done = backend.run_group(workdir, engine, settings, group.plan, progress,
+                                                 retry=grouped and retry_group_oom, reserve=(vram_reserve, ram_reserve),
+                                                 **preview_options)
+                        step_base += done["completed"]
+                        if return_latent:
+                            (workdir / "latent.npy").replace(directory / "latent.npy")
+                        return done
+
+                    track = None
+                    if fixed is not None:
+                        wave, rate = fixed
+                        track = wave[0, :, :round(frames * rate / sampling.FPS)].detach().float().cpu().T.numpy(), rate
+                    result, audio_info = video_io.render_groups(
+                        groups, job, parts, directory, target, render_group,
+                        model_management.throw_exception_if_processing_interrupted, resume_root=resume_root,
+                        signature=signature, generated_audio=track is None and audio_mode != "none",
+                        fixed_audio=track, continuation=continuation if grouped else "independent", archive_dir=archive_dir)
+                    if archive_dir:
+                        result["latent_archive"] = f"tela_latents/{execution}/manifest.json"
+                    outputs, video = backend.file_outputs(directory, target, audio_info,
+                                                          return_audio="1" in slots, return_latent=return_latent)
+            summary = {**result, "run": execution, "checkpoint": model.name, "gpu": resources.get("gpu"),
+                       "width": width, "height": height, "frames": frames, "seed": seed, "sampler": sampler,
+                       "scheduler": scheduler, "step_count": len(sigmas) - 1 if sigmas is not None else steps,
+                       "mode": mode, "capability": capability, "controlnet": controlnet is not None,
+                       "audio_mode": audio_mode, "reference_selection": reference_selection,
+                       "dropped_references": dropped_references, "plan": plan_view,
+                       "steps": history, "engine": resources["version"], "window_references": window_references,
+                       "warnings": warnings}
             report({key: value for key, value in summary.items() if key not in ("steps", "plan", "warnings")})
             preview = {"mode": mode, "run": execution, "steps": history, "history": preview_history,
-                       "config": preview_cfg, "latent": outputs[0], "error": preview_error}
-            return io.NodeOutput(*outputs, preview, ui={"tela": [summary]})
+                       "config": preview_cfg, "error": preview_error}
+            if outputs[0] is not None:
+                preview["latent"] = outputs[0]
+            return io.NodeOutput(*outputs, preview, video, summary, ui={"tela": [summary]})
         except model_management.InterruptProcessingException:
             report({"phase": "cancelled"})
             raise
@@ -861,6 +1365,23 @@ class TelaH3Sampler(io.ComfyNode):
 
 
 _install_task = None
+_upload_active = False
+
+
+def _local_engine_access(request):
+    # A browser-supplied executable path is trusted only on the local desktop.
+    if request.remote not in ("127.0.0.1", "::1", "::ffff:127.0.0.1") or request.headers.get("Forwarded") or request.headers.get("X-Forwarded-For"):
+        return False
+    host = request.host.lower()
+    if urlsplit("//" + host).hostname not in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+        return False
+    origin = request.headers.get("Origin")
+    return not origin or origin.lower() in (f"http://{host}", f"https://{host}")
+
+
+def _allow_upload(request):
+    # Uploaded archives are verified against official SHA-256 digests in runtime.install_archive().
+    return os.environ.get("TELA_ALLOW_ENGINE_UPLOAD") != "0"
 
 
 async def _request_data(request):
@@ -893,75 +1414,174 @@ def register_routes():
     async def list_dials(request):
         return web.json_response({"dials": backend.dial_choices()})
 
+    @routes.get(PREFIX + "/engine/versions")
+    async def engine_versions(request):
+        try:
+            refresh = request.query.get("refresh") == "1"
+            variant = request.query.get("variant") or None
+            return web.json_response(await asyncio.to_thread(runtime.engine_versions, refresh, variant))
+        except (ValueError, RuntimeError, OSError) as error:
+            return web.json_response({"message": str(error)}, status=400)
+
     @routes.get(PREFIX + "/engine")
     async def engine_status(request):
         status = runtime.install_status()
+        if status["phase"] in ("download", "extract", "verify", "upload"):
+            return web.json_response(status)
+        if _install_task is not None and not _install_task.done():
+            return web.json_response({"phase": "prepare", "message": "Checking engine and CUDA…"})
+        if request.query.get("progress") == "1" and _install_task is not None:
+            if error := _install_task.result():
+                return web.json_response({"phase": "error", "message": error, "paused": runtime.pending_download()}, status=400)
+        try:
+            cuda = await asyncio.to_thread(runtime.cuda_info)
+        except (ValueError, RuntimeError, OSError) as error:
+            cuda = {"variant": "cu128", "detected_variant": "cu128", "source": "error", "locked": False,
+                    "driver_cuda": None, "driver_version": None, "supported": list(runtime.VALID_CUDA_VARIANTS),
+                    "warning": str(error)}
         meta = {"custom_path": runtime.get_custom_executable(), "install_dir": str(runtime.INSTALL_DIR),
-                "target_version": runtime.VERSION,
-                "allow_upload": os.environ.get("TELA_ALLOW_ENGINE_UPLOAD") == "1"}
-        if request.query.get("progress") == "1" and status["phase"] in ("download", "extract", "verify"):
-            return web.json_response({**meta, **status})
+                "installed": runtime.installed_versions(), "installed_variants": runtime.installed_variants(),
+                "locked": bool(os.environ.get("TELA_EXECUTABLE")),
+                "downloads": os.environ.get("TELA_AUTO_DOWNLOAD") != "0", "target_version": runtime.VERSION,
+                "cuda": cuda, "paused": runtime.pending_download(),
+                "allow_upload": _allow_upload(request), "allow_local": _local_engine_access(request)}
         try:
             engine = await asyncio.to_thread(runtime.discover)
+            meta.update(version=engine.version, executable=str(engine.executable))
             device = await asyncio.to_thread(backend.cuda_device)
             info = await asyncio.to_thread(runtime.doctor, engine, device)
-            return web.json_response({"phase": "ready", **meta, **info})
+            payload = {"phase": "ready", **meta, **info}
         except runtime.RuntimeMissing as error:
-            return web.json_response({"phase": "missing", "message": str(error), **meta})
+            payload = {"phase": "missing", "message": str(error), **meta}
         except (ValueError, RuntimeError, OSError) as error:
-            return web.json_response({"phase": "error", "message": str(error), **meta}, status=400)
+            payload = {"phase": "error", "message": str(error), **meta}
+        if request.query.get("progress") == "1" and status["phase"] == "paused":
+            payload["paused_state"] = True
+            payload["paused"] = {
+                "version": status.get("version", ""),
+                "asset": status.get("asset", ""),
+                "variant": status.get("variant", ""),
+                "bytes": int(status.get("bytes") or 0),
+                "total": int(status.get("total") or 0),
+            }
+            if status.get("message"):
+                payload["pause_message"] = status["message"]
+        return web.json_response(payload)
+
+    @routes.post(PREFIX + "/engine/pause")
+    async def engine_pause(request):
+        try:
+            return web.json_response(await asyncio.to_thread(runtime.pause_download))
+        except RuntimeError as error:
+            return web.json_response({"message": str(error)}, status=409)
+
+    @routes.post(PREFIX + "/engine/cancel")
+    async def engine_cancel(request):
+        try:
+            raw = await request.text()
+            data = json.loads(raw) if raw.strip() else {}
+            if not isinstance(data, dict):
+                raise ValueError("Expected a JSON object.")
+            result = await asyncio.to_thread(runtime.cancel_download, data.get("version"), data.get("asset"))
+            if result.get("phase") == "cancelling":
+                return web.json_response(result, status=202)
+            return await engine_status(request)
+        except (ValueError, RuntimeError, OSError, TypeError) as error:
+            return web.json_response({"message": str(error)}, status=400)
+
+    @routes.post(PREFIX + "/engine/browse")
+    async def engine_browse(request):
+        if not _local_engine_access(request) or request.content_type != "application/json":
+            return web.json_response({"message": "Browse on the ComfyUI desktop only."}, status=403)
+        try:
+            return web.json_response({"path": await asyncio.to_thread(runtime.choose_local)})
+        except (OSError, RuntimeError) as error:
+            return web.json_response({"message": str(error)}, status=400)
 
     @routes.post(PREFIX + "/engine/upload")
     async def engine_upload(request):
-        if os.environ.get("TELA_ALLOW_ENGINE_UPLOAD") != "1":
-            return web.json_response({"phase": "error", "message": "Engine uploads are disabled. Use Auto Install or configure the engine on the server."}, status=403)
+        global _upload_active
+        if not _allow_upload(request) or os.environ.get("TELA_EXECUTABLE"):
+            return web.json_response({"message": "Engine uploads are disabled or the engine is locked."}, status=403)
+        if _upload_active or (_install_task is not None and not _install_task.done()):
+            return web.json_response({"message": "Another engine operation is in progress."}, status=409)
+        _upload_active = True
         try:
+            total = int(request.headers.get("Content-Length", "0") or 0)
             reader = await request.multipart()
             field = await reader.next()
             if field is None or not field.filename:
                 raise ValueError("Select a Tela .zip or .tar.gz archive to upload.")
             name = Path(field.filename).name
             if not runtime._is_archive(Path(name)):
-                raise ValueError("Only .zip, .tar.gz, or .tgz archives can be uploaded. For an extracted exe, paste its local path instead.")
+                raise ValueError("Only .zip, .tar.gz, or .tgz archives can be uploaded. Configure extracted engines with TELA_EXECUTABLE.")
             runtime.INSTALL_DIR.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".upload-", dir=runtime.INSTALL_DIR) as temp:
-                archive = Path(temp) / name
+                archive = Path(temp) / ("package.zip" if name.lower().endswith(".zip") else "package.tar.gz")
+                written = 0
+                runtime.set_upload_status("upload", bytes=0, total=total, filename=name)
                 with archive.open("wb") as output:
                     while True:
                         chunk = await field.read_chunk(1024 * 1024)
                         if not chunk:
                             break
                         output.write(chunk)
-                await asyncio.to_thread(runtime.install_archive, archive)
+                        written += len(chunk)
+                        runtime.set_upload_status("upload", bytes=written, total=total, filename=name)
+                runtime.set_upload_status("verify", filename=name)
+                if not runtime.has_catalog():
+                    await asyncio.to_thread(runtime._catalogue)
+                device = await asyncio.to_thread(backend.cuda_device)
+                await asyncio.to_thread(runtime.install_archive, archive, device, uploaded=True)
+            runtime.set_upload_status("idle")
             return await engine_status(request)
         except (ValueError, RuntimeError, OSError, TypeError) as error:
+            runtime.set_upload_status("idle")
             return web.json_response({"phase": "error", "message": str(error)}, status=400)
+        finally:
+            _upload_active = False
+            if runtime.install_status().get("phase") in ("upload", "verify"):
+                runtime.set_upload_status("idle")
 
     @routes.post(PREFIX + "/engine")
     async def engine_install(request):
         global _install_task
-        upgrade = False
         try:
             raw = await request.text()
-            if raw.strip():
-                data = json.loads(raw)
-                if not isinstance(data, dict):
-                    raise ValueError("Expected a JSON object.")
-                upgrade = bool(data.get("upgrade"))
+            data = json.loads(raw) if raw.strip() else {}
+            if not isinstance(data, dict):
+                raise ValueError("Expected a JSON object.")
+            if "path" in data and (not _local_engine_access(request) or request.content_type != "application/json"):
+                return web.json_response({"message": "Local paths require a local ComfyUI session."}, status=403)
+            if "version" in data and (not isinstance(data["version"], str)
+                                      or runtime._supported_patch(data["version"]) is None):
+                raise ValueError("Unsupported Tela version.")
+            variant = runtime._normalize_variant(data.get("variant")) if "variant" in data else None
+            if variant is not None:
+                runtime._cuda_variant(variant)
         except (ValueError, TypeError) as error:
             return web.json_response({"phase": "error", "message": str(error)}, status=400)
-        if _install_task is None or _install_task.done():
-            async def install():
-                try:
-                    device = await asyncio.to_thread(backend.cuda_device)
-                    await asyncio.to_thread(runtime.ensure, device, upgrade=upgrade)
-                except (OSError, RuntimeError, ValueError) as error:
-                    return str(error)
-                return None
+        if _upload_active or (_install_task is not None and not _install_task.done()):
+            return web.json_response({"message": "Another engine operation is in progress."}, status=409)
 
-            _install_task = asyncio.create_task(install())
-        # Polling clients can show progress from the shared download while
-        # the POST request waits for a verified result.
+        async def install():
+            try:
+                device = await asyncio.to_thread(backend.cuda_device)
+                if "path" in data:
+                    await asyncio.to_thread(runtime.load_local, data["path"], device)
+                elif "version" in data:
+                    await asyncio.to_thread(runtime.select_version, data["version"], device, variant)
+                else:
+                    await asyncio.to_thread(runtime.ensure, device, upgrade=bool(data.get("upgrade")))
+            except (runtime.DownloadPaused, runtime.DownloadCancelled):
+                return None
+            except Exception as error:
+                return str(error) or "Engine installation failed."
+            return None
+
+        _install_task = asyncio.create_task(install())
+        if "version" in data or "path" in data:
+            return web.json_response({"phase": "prepare", "message": "Checking engine and CUDA…"}, status=202)
         error = await asyncio.shield(_install_task)
         return web.json_response({"phase": "error", "message": error}, status=400) if error else await engine_status(request)
 

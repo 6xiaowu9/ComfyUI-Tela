@@ -3,6 +3,8 @@ import { api } from "../../scripts/api.js";
 
 const nodeId = "ComfyTelaH3Sampler";
 const previewId = "ComfyTelaPreview";
+const statusId = "ComfyTelaStatus";
+const advancedOptsId = "ComfyTelaAdvancedOptions";
 const windowId = "ComfyTelaWindow";
 const loraLoaderId = "ComfyTelaLoraLoader";
 const dialLoaderId = "ComfyTelaDialLoader";
@@ -11,6 +13,8 @@ const inspectorId = "ComfyTelaModelInspector";
 const eventName = "comfy-tela.status";
 const panels = new WeakMap();
 const viewers = new WeakMap();
+const statusPanels = new WeakMap();
+const memoryPanels = new WeakMap();
 const windowPanels = new WeakMap();
 const windowChoices = new WeakMap();
 let memoryProbe;
@@ -133,12 +137,10 @@ styles.textContent = `
   background: #15191f; border: 1px solid #28303b; font-size: 11.5px; }
 .tela-kv-k { color: #8c98a8; }
 .tela-kv-v { color: #dfe6ee; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-.tela-path-box { display: flex; flex-direction: column; gap: 4px; }
-.tela-path-box label { font-size: 11px; color: #9aa6b5; }
 .tela-path-row { display: flex; gap: 5px; }
-.tela-path-row input { flex: 1; min-width: 0; padding: 5px 8px; border-radius: 5px; border: 1px solid #3c4654;
+.tela-path-row input, .tela-path-row select { flex: 1; min-width: 0; padding: 5px 8px; border-radius: 5px; border: 1px solid #3c4654;
   background: #14181e; color: #eef3f8; font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
-.tela-path-row input:focus { outline: none; border-color: #74d4ba; }
+.tela-path-row input:focus, .tela-path-row select:focus { outline: none; border-color: #74d4ba; }
 .tela-tool-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .tela-tool button { font: inherit; cursor: pointer; padding: 5px 10px; border-radius: 6px;
   border: 1px solid #3e4754; background: #272d36; color: #e8eef4; transition: background .12s; }
@@ -148,10 +150,22 @@ styles.textContent = `
 .tela-tool button.primary:hover:not(:disabled) { background: #346d5c; }
 .tela-tool button.danger { background: #4c2727; border-color: #7d3c3c; color: #ffd4d0; }
 .tela-tool button.danger:hover:not(:disabled) { background: #5e3030; }
-.tela-progress { width: 100%; height: 6px; border-radius: 999px; background: #14181e; overflow: hidden; border: 1px solid #2a3340; }
-.tela-progress-bar { height: 100%; width: 0%; background: #59c9a5; transition: width .2s; }
+.tela-progress { flex: none; width: 100%; height: 9px; accent-color: #59c9a5; border-radius: 999px; background: #14181e; overflow: hidden; border: 1px solid #2a3340; }
 .tela-tool-msg { margin: 0; font-size: 11.5px; color: #aeb9c6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tela-tool-msg.warn { color: #f7c97e; }
 .tela-tool-msg.err { color: #ff9c8f; }
+.tela-section-label { display: block; font-size: 11px; color: #9aa6b5; margin-bottom: 4px; }
+.tela-variant-select { flex: 0 0 auto !important; width: auto; max-width: 126px; }
+.tela-local-group { display: flex; flex-direction: column; gap: 6px; padding: 8px; border-radius: 6px;
+  background: #15191f; border: 1px dashed #343e4c; transition: border-color .15s, background .15s; }
+.tela-local-group.drag-over { border-color: #74d4ba; background: rgba(116, 212, 186, .08); }
+.tela-status-box { padding: 7px 8px; border-radius: 6px; background: #15191f; border: 1px solid #28303b;
+  font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: #d6dfe9; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+.tela-status-details { border-radius: 6px; background: #15191f; border: 1px solid #28303b; padding: 6px 8px; }
+.tela-status-details summary { cursor: pointer; font-size: 11.5px; color: #cfd9e4; user-select: none; }
+.tela-status-table { width: 100%; margin-top: 6px; border-collapse: collapse; font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
+.tela-status-table th, .tela-status-table td { text-align: left; padding: 3px 6px; border-bottom: 1px solid #232a34; }
+.tela-status-table th { color: #8c98a8; font-weight: 500; }
 .tela-findings { flex: 1; min-height: 70px; max-height: 170px; overflow: auto; border-radius: 6px;
   background: #15191f; border: 1px solid #28303b; padding: 4px; }
 .tela-finding { padding: 5px 7px; border-bottom: 1px solid #232a34; }
@@ -187,7 +201,11 @@ async function request(path, data) {
         body: JSON.stringify(data),
     });
     const result = await response.json();
-    if (!response.ok) throw new Error(result.message || `HTTP ${response.status}`);
+    if (!response.ok) {
+        const error = new Error(result.message || `HTTP ${response.status}`);
+        if (result.paused !== undefined) error.paused = result.paused;
+        throw error;
+    }
     return result;
 }
 
@@ -224,14 +242,23 @@ function samplerWidgetValues(data, widgets) {
     let saved = data.widgets_values_named;
     const values = data.widgets_values;
     if (!saved && Array.isArray(values)) {
-        const leading = ["checkpoint", "text_encoder", "video_vae", "audio_vae", "width", "height",
-            "seed", "control_after_generate", "steps"];
+        const models = ["checkpoint", "text_encoder", "video_vae", "audio_vae", "width", "height"];
+        const leading = [...models, "seed", "control_after_generate", "steps"];
         const common = ["window_count", "reference_selection", "ref_image_size", "scheduler",
             "video_shift", "attention", "vram_limit_gb"];
         const selectionModes = ["mentioned", "connected"];
-        // Older positional saves had numeric `seed` at slot 6 and can be identified by Reference Selection.
         let fields;
-        if (typeof values[6] === "number" && selectionModes.includes(values[11])) {
+        if (typeof values[6] === "string" && typeof values[12] === "number" && selectionModes.includes(values[11])) {
+            // Pre-modularization layout: native_sampler at 6, attention at 7, window_count at 8, scheduler at 9, seed at 12.
+            fields = [...models, "native_sampler", "attention", "window_count", "scheduler",
+                "ref_image_size", "reference_selection", "seed", "control_after_generate", "steps",
+                "video_shift", "audio_shift", "vram_limit_gb", "ram_budget_gb", "use_guide_audio", "audio_mode"];
+        } else if (typeof values[6] === "string" && typeof values[13] === "number" && selectionModes.includes(values[10]) && values.length === 16) {
+            fields = [...models, "native_sampler", "attention", "window_count", "scheduler",
+                "reference_selection", "audio_mode", "output_mode", "seed", "control_after_generate", "steps"];
+        } else if (typeof values[6] === "string" && typeof values[8] === "number" && values.length === 11) {
+            fields = [...models, "native_sampler", "scheduler", "seed", "control_after_generate", "steps"];
+        } else if (typeof values[6] === "number" && selectionModes.includes(values[11])) {
             fields = [...leading, "native_sampler", ...common, "use_guide_audio", "ram_budget_gb",
                 "audio_mode", "cfg", "negative_prompt", "audio_shift", "keyframe_until"];
         } else if (typeof values[6] === "number" && selectionModes.includes(values[10])) {
@@ -280,21 +307,58 @@ function showPlan(panel, plan, engine) {
     panel.windows.hidden = false;
     panel.windowSummary.textContent = `Tela ${engine ?? ""} · ${plan.windows.length} window(s) · ${plan.blend} blend`;
     panel.resources.textContent = `VRAM ${gb(plan.gpu_mib)} GB estimated / ${gb(plan.vram_cap_mib)} GB cap (${gb(plan.available_vram_mib)} GB free)\nRAM ${gb(plan.ram_mib)} GB estimated / ${gb(plan.host_cap_mib)} GB available after reserve`;
+    if (plan.stages_mib) {
+        const stages = Object.entries(plan.stages_mib).map(([name, size]) => `${name} ${gb(size)}`);
+        panel.resources.textContent += `\nPeak group RAM (GiB) · ${stages.join(" / ")}\nDisk estimate · ${gb(plan.disk_mib)} GiB`;
+    }
+    if (plan.gpu_stages_mib) {
+        const estimates = Object.entries(plan.gpu_stages_mib).map(([name, size]) => `${name} ${gb(size)}`);
+        panel.resources.textContent += `\nVRAM estimates (GiB) · ${estimates.join(" / ")}`;
+    }
     panel.windowRows.replaceChildren();
     for (const [index, item] of plan.windows.entries()) {
         row(panel.windowRows, [index + 1, `${item.start}–${item.end - 1}`, item.overlap, item.prompt]);
     }
 }
 
+const mb = bytes => (bytes / 1048576).toFixed(1);
+
+function formatCudaLabel(cuda) {
+    if (!cuda) return "—";
+    const variant = cuda.variant || "cu128";
+    const driver = cuda.driver_cuda
+        ? `Driver CUDA ${cuda.driver_cuda}${cuda.driver_version ? ` (${cuda.driver_version})` : ""}`
+        : "Driver not detected";
+    if (cuda.source === "env") return `${variant} · locked by TELA_CUDA (${driver})`;
+    if (cuda.source === "override") return `${variant} · manual (${driver})`;
+    if (cuda.source === "nvidia-smi") return `${variant} · auto (${driver})`;
+    if (cuda.source === "cuda-driver") return `${variant} · auto via driver (${driver})`;
+    if (cuda.source === "error") return `${variant} · check failed`;
+    const detail = cuda.detail || "nvidia-smi & CUDA driver unavailable";
+    return `${variant} · fallback (${detail})`;
+}
+
 function engineLabel(report) {
+    const tag = report.variant ? ` (${report.variant})` : "";
     switch (report.phase) {
         case "ready": return `Tela ${report.version} · ABI ${report.abi} · ${report.gpu} · ${gb(report.vram_mib)} GB VRAM free`;
-        case "download": return report.total
-            ? `Downloading Tela ${report.version} · ${Math.round(100 * report.bytes / report.total)}%`
-            : `Downloading Tela ${report.version} · ${Math.round(report.bytes / 1048576)} MiB`;
-        case "verify": return "Verifying Tela and CUDA";
-        case "extract": return "Extracting verified archive";
-        default: return report.message || "Checking Tela";
+        case "download": {
+            const speed = report.speed_bps ? ` · ${mb(report.speed_bps)} MiB/s` : "";
+            return report.total
+                ? `Downloading Tela v${report.version}${tag} · ${Math.round(100 * report.bytes / report.total)}%${speed}`
+                : `Downloading Tela v${report.version}${tag} · ${mb(report.bytes || 0)} MiB${speed}`;
+        }
+        case "paused": {
+            const pct = report.total ? ` · ${Math.round(100 * (report.bytes || 0) / report.total)}%` : "";
+            const range = report.total ? ` (${mb(report.bytes || 0)} / ${mb(report.total)} MiB)` : ` (${mb(report.bytes || 0)} MiB)`;
+            return `Paused Tela v${report.version}${tag}${pct}${range}`;
+        }
+        case "upload": return report.total
+            ? `Uploading ${report.filename || "archive"} · ${Math.round(100 * (report.bytes || 0) / report.total)}%`
+            : `Uploading ${report.filename || "archive"} · ${mb(report.bytes || 0)} MiB`;
+        case "verify": return "Verifying SHA-256, ABI and CUDA…";
+        case "extract": return "Extracting verified archive…";
+        default: return report.message || "Checking Tela…";
     }
 }
 
@@ -322,83 +386,551 @@ function bindSeedWidgets(node) {
     requestAnimationFrame(sync);
 }
 
-function resolveInputNode(node, inputIndex) {
+const graphKeys = new WeakMap();
+let nextGraphKey = 1;
+
+function getGraphKey(graph) {
+    if (!graph || typeof graph !== "object") return "none";
+    let key = graphKeys.get(graph);
+    if (!key) {
+        key = graph.id != null ? String(graph.id) : `g${nextGraphKey++}`;
+        graphKeys.set(graph, key);
+    }
+    return key;
+}
+
+function allGraphs(root = app.graph) {
+    const graphs = [];
     const seen = new Set();
-    while (node && !seen.has(node)) {
-        seen.add(node);
-        const graph = node.graph ?? app.graph;
-        const linkId = node.inputs?.[inputIndex]?.link;
-        const link = graph?.links?.[linkId] ?? graph?.links?.get?.(linkId);
-        const source = node.getInputNode?.(inputIndex) ?? (link && graph.getNodeById?.(link.origin_id));
-        if (!source || (source.type !== "Reroute" && source.comfyClass !== "Reroute")) return source ?? null;
-        node = source;
-        inputIndex = 0;
-    }
-    return null;
-}
-
-function readUpstreamSigmaSteps(node, inputIndex) {
-    const upstream = resolveInputNode(node, inputIndex);
-    if (!upstream) return null;
-    const stepsVal = upstream.widgets?.find(w => w.name === "steps" || w.name === "num_steps")?.value;
-    if (Number.isFinite(Number(stepsVal)) && Number(stepsVal) >= 1) {
-        return Math.round(Number(stepsVal));
-    }
-    const sigmasWidget = upstream.widgets?.find(w => typeof w.value === "string" && /[0-9].*[,\s;]+[0-9]/.test(w.value));
-    const sigmasText = upstream.widgets?.find(w => w.name === "sigmas" && typeof w.value === "string")?.value
-        ?? sigmasWidget?.value
-        ?? (typeof upstream.widgets_values?.[0] === "string" ? upstream.widgets_values[0] : null);
-    if (typeof sigmasText === "string") {
-        const values = sigmasText.split(/[\s,;]+/).filter(Boolean).map(Number).filter(Number.isFinite);
-        if (values.length >= 2) return values.length - 1;
-    }
-    return null;
-}
-
-const hookedSigmaUpstreams = new WeakSet();
-
-function bindSigmaWidgets(node, state) {
-    const setStepsValue = value => {
-        const idx = node.widgets?.findIndex(widget => widget.name === "steps") ?? -1;
-        const stepsWidget = idx >= 0 ? node.widgets[idx] : null;
-        if (!stepsWidget || !Number.isFinite(Number(value)) || Number(value) < 1) return;
-        const next = Math.round(Number(value));
-        if (stepsWidget.value !== next) {
-            stepsWidget.value = next;
-            if (Array.isArray(node.widgets_values) && idx >= 0) node.widgets_values[idx] = next;
-            if (stepsWidget.inputEl) stepsWidget.inputEl.value = String(next);
-            stepsWidget.callback?.(next);
+    const visit = graph => {
+        if (!graph || seen.has(graph)) return;
+        seen.add(graph);
+        graphs.push(graph);
+        const subgraphs = graph.subgraphs instanceof Map
+            ? graph.subgraphs.values()
+            : Array.isArray(graph.subgraphs)
+                ? graph.subgraphs
+                : Object.values(graph.subgraphs ?? {});
+        for (const sub of subgraphs) visit(sub);
+        for (const candidate of graph._nodes ?? []) {
+            if (candidate?.subgraph) visit(candidate.subgraph);
         }
-        node.setDirtyCanvas?.(true, true);
-        app.canvas?.setDirty?.(true, true);
     };
-    const hookUpstream = inputIndex => {
-        const upstream = resolveInputNode(node, inputIndex);
-        if (!upstream || hookedSigmaUpstreams.has(upstream)) return;
-        hookedSigmaUpstreams.add(upstream);
-        for (const w of upstream.widgets ?? []) {
-            const prev = w.callback;
-            w.callback = function () {
+    visit(root);
+    return graphs;
+}
+
+function getGraphLink(graph, linkId) {
+    if (!graph?.links || linkId == null) return null;
+    if (typeof graph.links.get === "function") {
+        return graph.links.get(linkId)
+            ?? graph.links.get(Number(linkId))
+            ?? graph.links.get(String(linkId))
+            ?? null;
+    }
+    return graph.links[linkId] ?? graph.links[String(linkId)] ?? null;
+}
+
+function findLocalNode(id, graph) {
+    if (id == null || !graph) return null;
+    const direct = graph.getNodeById?.(id);
+    if (direct) return direct;
+    if (typeof id === "string" && /^-?\d+$/.test(id)) {
+        const numeric = graph.getNodeById?.(Number(id));
+        if (numeric) return numeric;
+    }
+    return graph._nodes?.find(candidate => String(candidate.id) === String(id)) ?? null;
+}
+
+function findParentSubgraphNode(subgraph) {
+    if (!subgraph) return null;
+    for (const graph of allGraphs()) {
+        for (const candidate of graph._nodes ?? []) {
+            if (candidate?.subgraph === subgraph) return candidate;
+        }
+    }
+    return null;
+}
+
+function findGraphNode(id, graph = app.graph) {
+    if (id == null || !graph) return null;
+    if (typeof id === "string" && id.includes(":")) {
+        let currentGraph = graph;
+        let found = null;
+        for (const part of id.split(":")) {
+            found = findLocalNode(part, currentGraph);
+            if (!found) break;
+            currentGraph = found.subgraph ?? null;
+        }
+        if (found) return found;
+    }
+    const local = findLocalNode(id, graph);
+    if (local) return local;
+    for (const candidateGraph of allGraphs(graph)) {
+        if (candidateGraph === graph) continue;
+        const match = findLocalNode(id, candidateGraph);
+        if (match) return match;
+    }
+    return null;
+}
+
+function findWirelessSetter(node, graph) {
+    const kind = String(node.comfyClass || node.type || "");
+    if (kind !== "GetNode") return null;
+    if (typeof node.findSetter === "function") {
+        try {
+            const found = node.findSetter(graph);
+            if (found) return found;
+        } catch {}
+    }
+    const key = node.widgets?.[0]?.value ?? node.widgets_values?.[0];
+    if (!key) return null;
+    return (graph?._nodes ?? []).find(candidate => {
+        const cKind = String(candidate.comfyClass || candidate.type || "");
+        const cKey = candidate.widgets?.[0]?.value ?? candidate.widgets_values?.[0];
+        return cKind === "SetNode" && cKey === key;
+    }) ?? null;
+}
+
+function resolveInputLink(node, inputIndex, onHop = null) {
+    const seen = new Set();
+    let current = node;
+    let idx = inputIndex;
+    while (current) {
+        const graph = current.graph ?? app.graph;
+        const linkId = current.inputs?.[idx]?.link;
+        if (linkId == null) return null;
+        const visitKey = `${getGraphKey(graph)}:${current.id}:${idx}:${linkId}`;
+        if (seen.has(visitKey)) return null;
+        seen.add(visitKey);
+        const link = getGraphLink(graph, linkId);
+        if (link && graph?.inputNode && String(link.origin_id) === String(graph.inputNode.id)) {
+            const parent = findParentSubgraphNode(graph);
+            if (!parent) return null;
+            onHop?.(parent);
+            current = parent;
+            idx = link.origin_slot ?? 0;
+            continue;
+        }
+        const source = current.getInputNode?.(idx) ?? (link ? findLocalNode(link.origin_id, graph) : null);
+        if (!source) return null;
+        onHop?.(source);
+        const slot = link?.origin_slot ?? 0;
+        const kind = String(source.comfyClass || source.type || "");
+        if (/reroute/i.test(kind)) {
+            current = source;
+            idx = 0;
+            continue;
+        }
+        const setter = findWirelessSetter(source, source.graph ?? graph);
+        if (setter) {
+            onHop?.(setter);
+            current = setter;
+            idx = 0;
+            continue;
+        }
+        if (source.mode === 4) {
+            const outType = source.outputs?.[slot]?.type ?? current.inputs?.[idx]?.type;
+            const matchIdx = (source.inputs ?? []).findIndex(inp =>
+                inp.link != null && (!outType || outType === "*" || inp.type === outType || inp.type === "*"));
+            if (matchIdx >= 0) {
+                current = source;
+                idx = matchIdx;
+                continue;
+            }
+        }
+        if (source.subgraph?.outputNode) {
+            current = source.subgraph.outputNode;
+            idx = slot;
+            continue;
+        }
+        return { node: source, slot, linkId };
+    }
+    return null;
+}
+
+function resolveInputNode(node, inputIndex) {
+    return resolveInputLink(node, inputIndex)?.node ?? null;
+}
+
+const STEP_WIDGET_NAMES = [
+    "steps", "num_steps", "sampling_steps", "num_inference_steps",
+    "inference_steps", "total_steps", "n_steps", "sigma_steps", "step_count",
+];
+const SIGMA_TEXT_NAMES = [
+    "sigmas", "custom_sigmas", "sigma_string", "sigmas_string", "sigmas_str", "sigma_str",
+    "sigma_text", "sigmas_text", "sigma_list", "sigmas_list", "manual_sigmas",
+    "knots", "schedule", "values", "floats", "float_list", "numbers",
+];
+
+function sigmaArrayCount(values, requireDescending = true) {
+    if (!Array.isArray(values) || values.length < 2) return null;
+    if (!values.every(v => typeof v === "number" && Number.isFinite(v))) return null;
+    if (requireDescending) {
+        if (values[values.length - 1] < 0) return null;
+        for (let i = 1; i < values.length; i++) {
+            if (values[i - 1] <= values[i]) return null;
+        }
+    }
+    return values.length - 1;
+}
+
+function parseSigmaCount(text, strict = false, requireDescending = false) {
+    if (typeof text !== "string") return null;
+    let cleaned = text
+        .replace(/\/\/[^\n]*/g, " ")
+        .replace(/#[^\n]*/g, " ")
+        .replace(/\/\*[\s\S]*?\*\//g, " ")
+        .replace(/[，、]/g, ",")
+        .replace(/；/g, ";")
+        .replace(/（/g, "(")
+        .replace(/）/g, ")")
+        .replace(/【/g, "[")
+        .replace(/】/g, "]")
+        .replace(/->|=>|→/g, ",")
+        .trim();
+    if (!cleaned) return null;
+    const linspace = cleaned.match(/\blinspace\s*\([^,]+,[^,]+,\s*(?:steps\s*=\s*|num\s*=\s*)?(\d+)\s*(?:,|\))/i);
+    if (linspace) {
+        const n = Number(linspace[1]);
+        return Number.isFinite(n) && n >= 2 ? n - 1 : null;
+    }
+    cleaned = cleaned.replace(/^(?:sigmas?|knots|schedule|values)\s*[:=]\s*/i, "").trim();
+    if (strict) {
+        if (/\d+\.\d+\.\d+/.test(cleaned) || /^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(cleaned)) return null;
+        if (!/^[\s,\[\](){};:'"|0-9eE.+\-]+$/.test(cleaned)) return null;
+        if (!/[\s,;|]/.test(cleaned)) return null;
+    }
+    const matches = cleaned.match(/[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/g);
+    if (!matches) return null;
+    const values = matches.map(Number).filter(Number.isFinite);
+    return sigmaArrayCount(values, requireDescending);
+}
+
+function readNumericInput(node, names, seen = new Set()) {
+    const linkedIdx = (node.inputs ?? []).findIndex(input => names.includes(input.name) && input.link != null);
+    if (linkedIdx >= 0) {
+        const upstream = resolveInputNode(node, linkedIdx);
+        if (upstream && !seen.has(upstream)) {
+            const nextSeen = new Set(seen);
+            nextSeen.add(upstream);
+            const nested = readNumericInput(upstream, [...names, "value", "int", "number", "float"], nextSeen);
+            if (nested !== null) return nested;
+            const firstNum = upstream.widgets?.find(w => typeof w.value === "number" && Number.isFinite(w.value));
+            if (firstNum) return firstNum.value;
+        }
+        return null;
+    }
+    const widget = node.widgets?.find(w => names.includes(w.name));
+    if (!widget || widget.value === "" || widget.value == null || typeof widget.value === "boolean") return null;
+    const parsed = Number(widget.value);
+    return Number.isFinite(parsed) ? parsed : null;
+}
+
+function readStringInput(node, names, seen = new Set()) {
+    const linkedIdx = (node.inputs ?? []).findIndex(input => names.includes(input.name) && input.link != null);
+    if (linkedIdx >= 0) {
+        const upstream = resolveInputNode(node, linkedIdx);
+        if (upstream && !seen.has(upstream)) {
+            const nextSeen = new Set(seen);
+            nextSeen.add(upstream);
+            const nested = readStringInput(upstream, [...names, "value", "string", "text", "sigmas"], nextSeen);
+            if (nested !== null) return nested;
+            const firstStr = upstream.widgets?.find(w => typeof w.value === "string");
+            if (firstStr) return firstStr.value;
+        }
+        return null;
+    }
+    const widget = node.widgets?.find(w => names.includes(w.name) && typeof w.value === "string");
+    return widget ? widget.value : null;
+}
+
+function pickSwitchInput(upstream, candidates) {
+    if (candidates.length <= 1) return candidates[0]?.index ?? -1;
+    const boolWidget = upstream.widgets?.find(w =>
+        ["switch", "boolean", "condition", "enabled", "select"].includes(w.name) && typeof w.value === "boolean");
+    if (boolWidget) {
+        const targetName = boolWidget.value ? /true|on|yes|1/i : /false|off|no|2|0/i;
+        const match = candidates.find(c => targetName.test(c.input.name));
+        if (match) return match.index;
+    }
+    const indexWidget = upstream.widgets?.find(w =>
+        ["select", "index", "input"].includes(w.name) && typeof w.value === "number" && Number.isFinite(w.value));
+    if (indexWidget) {
+        const byName = candidates.find(c => c.input.name.endsWith(String(Math.round(indexWidget.value))));
+        if (byName) return byName.index;
+    }
+    return candidates[0].index;
+}
+
+function readUpstreamSigmaSteps(node, inputIndex, seen = new Set()) {
+    const resolved = resolveInputLink(node, inputIndex);
+    if (!resolved) return null;
+    const { node: upstream, slot } = resolved;
+    if (seen.has(upstream)) return null;
+    const nextSeen = new Set(seen);
+    nextSeen.add(upstream);
+    const kind = String(upstream.comfyClass || upstream.type || "");
+    const sigmaInputs = (upstream.inputs ?? [])
+        .map((input, index) => ({ input, index }))
+        .filter(({ input }) => input.link != null && (input.type === "SIGMAS" || /^sigmas?(?:_\d+)?$/i.test(input.name)));
+    if (sigmaInputs.length > 0) {
+        const chosenIdx = /switch/i.test(kind) ? pickSwitchInput(upstream, sigmaInputs) : sigmaInputs[0].index;
+        if (/resample|interpolate/i.test(kind)) {
+            const resampled = readNumericInput(upstream, STEP_WIDGET_NAMES, nextSeen);
+            if (resampled !== null && resampled >= 1) return Math.round(resampled);
+        }
+        const base = chosenIdx >= 0 ? readUpstreamSigmaSteps(upstream, chosenIdx, nextSeen) : null;
+        if (kind === "SplitSigmas") {
+            const step = readNumericInput(upstream, ["step"], nextSeen);
+            if (base === null || step === null) return null;
+            const clamped = Math.max(0, Math.min(base, Math.round(step)));
+            const out = slot === 0 ? clamped : base - clamped;
+            return out >= 1 ? out : null;
+        }
+        if (kind === "SplitSigmasDenoise") {
+            const denoise = readNumericInput(upstream, ["denoise"], nextSeen);
+            if (base === null || denoise === null) return null;
+            const low = Math.max(0, Math.min(base, Math.trunc(base * denoise)));
+            const out = slot === 0 ? base - low : low;
+            return out >= 1 ? out : null;
+        }
+        if (kind === "ExtendIntermediateSigmas") {
+            const ext = readNumericInput(upstream, ["steps"], nextSeen);
+            const startAt = readNumericInput(upstream, ["start_at_sigma"], nextSeen) ?? -1;
+            const endAt = readNumericInput(upstream, ["end_at_sigma"], nextSeen) ?? -1;
+            if (base !== null && ext !== null && ext >= 0 && startAt < 0 && endAt <= 0) {
+                return base * (Math.round(ext) + 1);
+            }
+            return null;
+        }
+        if (/switch/i.test(kind) || !/split|slice|trim|drop|filter|concat|join|merge|extend|resample|interpolate/i.test(kind)) {
+            return base;
+        }
+        return null;
+    }
+    const stepsVal = readNumericInput(upstream, STEP_WIDGET_NAMES, nextSeen);
+    if (stepsVal !== null && stepsVal >= 1) {
+        const rounded = Math.round(stepsVal);
+        if (kind === "SDTurboScheduler") {
+            const denoise = readNumericInput(upstream, ["denoise"], nextSeen);
+            if (denoise !== null && denoise < 1) return Math.max(1, Math.min(rounded, Math.trunc(10 * denoise)));
+        }
+        return rounded;
+    }
+    const explicitText = readStringInput(upstream, SIGMA_TEXT_NAMES, nextSeen);
+    const explicitCount = parseSigmaCount(explicitText, false, false);
+    if (explicitCount !== null) return explicitCount;
+    const singularStep = readNumericInput(upstream, ["step"], nextSeen);
+    if (singularStep !== null && singularStep >= 1) {
+        return Math.round(singularStep);
+    }
+    const genericText = readStringInput(upstream, ["text", "string", "value", "input", "data"], nextSeen);
+    const genericCount = parseSigmaCount(genericText, true, false);
+    if (genericCount !== null) return genericCount;
+    for (const widget of upstream.widgets ?? []) {
+        const arrCount = sigmaArrayCount(widget.value, true);
+        if (arrCount !== null) return arrCount;
+        if (typeof widget.value !== "string") continue;
+        const count = parseSigmaCount(widget.value, true, true);
+        if (count !== null) return count;
+    }
+    for (const raw of upstream.widgets_values ?? []) {
+        const arrCount = sigmaArrayCount(raw, true);
+        if (arrCount !== null) return arrCount;
+        if (typeof raw !== "string") continue;
+        const count = parseSigmaCount(raw, true, true);
+        if (count !== null) return count;
+    }
+    const passthrough = (upstream.inputs ?? [])
+        .map((input, index) => ({ input, index }))
+        .filter(({ input }) => input.link != null && (
+            ["STRING", "FLOAT", "LIST", "*", "ANY"].includes(String(input.type))
+            || /sigma|knot|schedule|float|list|text|str|value|input|switch/i.test(String(input.name))
+        ));
+    for (const { index } of passthrough) {
+        const count = readUpstreamSigmaSteps(upstream, index, nextSeen);
+        if (count !== null) return count;
+    }
+    return null;
+}
+
+const hookedSigmaUpstreams = new WeakMap();
+const hookedSigmaWidgets = new WeakSet();
+const hookedSigmaInputEls = new WeakSet();
+
+function bindSigmaInputElement(el, notify) {
+    if (!el || hookedSigmaInputEls.has(el)) return;
+    hookedSigmaInputEls.add(el);
+    el.addEventListener("input", notify);
+    el.addEventListener("change", notify);
+}
+
+function ensureSigmaUpstreamHooks(upstream, listener, registry) {
+    if (!upstream) return;
+    let listeners = hookedSigmaUpstreams.get(upstream);
+    const notify = () => {
+        const active = hookedSigmaUpstreams.get(upstream);
+        if (!active) return;
+        for (const fn of Array.from(active)) fn();
+    };
+    if (!listeners) {
+        listeners = new Set();
+        hookedSigmaUpstreams.set(upstream, listeners);
+        const prevConn = upstream.onConnectionsChange;
+        upstream.onConnectionsChange = function () {
+            const res = prevConn?.apply(this, arguments);
+            notify();
+            setTimeout(notify, 50);
+            return res;
+        };
+        const prevWidgetChanged = upstream.onWidgetChanged;
+        upstream.onWidgetChanged = function () {
+            const res = prevWidgetChanged?.apply(this, arguments);
+            notify();
+            return res;
+        };
+        const prevPropChanged = upstream.onPropertyChanged;
+        upstream.onPropertyChanged = function () {
+            const res = prevPropChanged?.apply(this, arguments);
+            notify();
+            return res;
+        };
+    }
+    listeners.add(listener);
+    registry.add(listeners);
+    for (const widget of upstream.widgets ?? []) {
+        if (!hookedSigmaWidgets.has(widget)) {
+            hookedSigmaWidgets.add(widget);
+            const prev = widget.callback;
+            widget.callback = function () {
                 const res = prev?.apply(this, arguments);
-                sync();
+                notify();
                 return res;
             };
         }
-    };
-    const sync = () => {
-        const index = (node.inputs ?? []).findIndex(input => input.name === "sigmas");
-        const linked = index !== -1 && node.inputs[index].link != null;
-        const stepsWidget = node.widgets?.find(widget => widget.name === "steps");
-        if (stepsWidget) {
-            stepsWidget.disabled = linked;
-            if (stepsWidget.options) stepsWidget.options.read_only = linked;
-            if (linked) {
-                hookUpstream(index);
-                const count = readUpstreamSigmaSteps(node, index);
-                if (count !== null) setStepsValue(count);
+        bindSigmaInputElement(widget.inputEl, notify);
+        if (widget.element) {
+            if (["INPUT", "TEXTAREA", "SELECT"].includes(widget.element.tagName)) {
+                bindSigmaInputElement(widget.element, notify);
+            } else {
+                for (const child of widget.element.querySelectorAll?.("input, textarea, select") ?? []) {
+                    bindSigmaInputElement(child, notify);
+                }
             }
         }
+    }
+}
+
+function hookSigmaChain(node, inputIndex, listener, registry, visited = new Set()) {
+    const resolved = resolveInputLink(node, inputIndex, hop => ensureSigmaUpstreamHooks(hop, listener, registry));
+    const source = resolved?.node;
+    if (!source || visited.has(source)) return;
+    visited.add(source);
+    ensureSigmaUpstreamHooks(source, listener, registry);
+    for (const [i, input] of (source.inputs ?? []).entries()) {
+        if (input.link != null) hookSigmaChain(source, i, listener, registry, visited);
+    }
+}
+
+function bindSigmaWidgets(node, state) {
+    const listenerSets = new Set();
+    let baseLabelCaptured = false;
+    let baseLabel;
+    let runtimeLinkKey = null;
+    let runtimeSteps = null;
+    const clearHooks = () => {
+        for (const set of listenerSets) set.delete(sync);
+        listenerSets.clear();
+    };
+    const captureBaseLabel = stepsWidget => {
+        if (!baseLabelCaptured) {
+            baseLabelCaptured = true;
+            baseLabel = stepsWidget.label;
+        }
+        return baseLabel || "Steps";
+    };
+    const setWidgetLabel = (stepsWidget, text) => {
+        captureBaseLabel(stepsWidget);
+        const nextLabel = text === null ? baseLabel : text;
+        if (stepsWidget.label !== nextLabel) stepsWidget.label = nextLabel;
+    };
+    const findSigmaLink = () => {
+        const direct = (node.inputs ?? []).findIndex(input => input.name === "sigmas" || input.type === "SIGMAS");
+        return direct !== -1 && node.inputs[direct].link != null ? { owner: node, index: direct } : null;
+    };
+    const currentLinkKey = target => {
+        if (!target) return null;
+        const resolved = resolveInputLink(target.owner, target.index);
+        return resolved
+            ? `${getGraphKey(resolved.node.graph)}:${resolved.node.id}:${resolved.slot}`
+            : `raw:${target.owner.inputs?.[target.index]?.link}`;
+    };
+    const setStepsValue = (value, source = "static") => {
+        const stepsWidget = node.widgets?.find(widget => widget.name === "steps");
+        if (!stepsWidget || !Number.isFinite(Number(value)) || Number(value) < 1) return;
+        const target = findSigmaLink();
+        if (source === "runtime" && !target) return;
+        const next = Math.round(Number(value));
+        const prev = stepsWidget.value;
+        const serializable = (node.widgets ?? []).filter(
+            widget => widget.serialize !== false && widget.options?.serialize !== false,
+        );
+        const serializedIdx = serializable.indexOf(stepsWidget);
+        if (prev !== next || (stepsWidget.inputEl && stepsWidget.inputEl.value !== String(next))) {
+            const wasDisabled = stepsWidget.disabled;
+            stepsWidget.disabled = false;
+            stepsWidget.value = next;
+            if (stepsWidget.inputEl) stepsWidget.inputEl.value = String(next);
+            stepsWidget.callback?.(next, app.canvas, node, [0, 0], undefined);
+            if (prev !== next) node.onWidgetChanged?.(stepsWidget.name, next, prev, stepsWidget);
+            stepsWidget.disabled = wasDisabled;
+        }
+        if (Array.isArray(node.widgets_values) && serializedIdx >= 0 && serializedIdx < node.widgets_values.length) {
+            node.widgets_values[serializedIdx] = next;
+        }
+        if (source === "runtime" || source === "runtime-custom") {
+            runtimeLinkKey = currentLinkKey(target);
+            runtimeSteps = next;
+            setWidgetLabel(stepsWidget, `${captureBaseLabel(stepsWidget)} (sigmas)`);
+        }
         node.setDirtyCanvas?.(true, true);
+        node.graph?.setDirtyCanvas?.(true, true);
+        app.canvas?.setDirty?.(true, true);
+    };
+    const sync = () => {
+        clearHooks();
+        const target = findSigmaLink();
+        const linked = target !== null;
+        const stepsWidget = node.widgets?.find(widget => widget.name === "steps");
+        if (stepsWidget) {
+            if (linked) {
+                const key = currentLinkKey(target);
+                if (key !== runtimeLinkKey) {
+                    runtimeLinkKey = null;
+                    runtimeSteps = null;
+                }
+                hookSigmaChain(target.owner, target.index, sync, listenerSets);
+                const count = readUpstreamSigmaSteps(target.owner, target.index);
+                if (count !== null) {
+                    setStepsValue(count, "static");
+                    setWidgetLabel(stepsWidget, `${captureBaseLabel(stepsWidget)} (sigmas)`);
+                } else if (runtimeSteps !== null) {
+                    setStepsValue(runtimeSteps, "static");
+                    setWidgetLabel(stepsWidget, `${captureBaseLabel(stepsWidget)} (sigmas)`);
+                } else {
+                    setWidgetLabel(stepsWidget, `${captureBaseLabel(stepsWidget)} (auto)`);
+                }
+            } else {
+                runtimeLinkKey = null;
+                runtimeSteps = null;
+                setWidgetLabel(stepsWidget, null);
+            }
+            stepsWidget.disabled = linked;
+            if (stepsWidget.options) stepsWidget.options.read_only = linked;
+        }
+        node.setDirtyCanvas?.(true, true);
+        node.graph?.setDirtyCanvas?.(true, true);
         app.canvas?.setDirty?.(true, true);
     };
     state.setSteps = setStepsValue;
@@ -418,6 +950,11 @@ function bindSigmaWidgets(node, state) {
         setTimeout(sync, 400);
         return result;
     };
+    const previousRemoved = node.onRemoved;
+    node.onRemoved = function () {
+        clearHooks();
+        return previousRemoved?.apply(this, arguments);
+    };
     requestAnimationFrame(sync);
     setTimeout(sync, 150);
 }
@@ -428,6 +965,271 @@ function attach(node) {
     bindMemoryWidgets(node, panel);
     bindSeedWidgets(node);
     bindSigmaWidgets(node, panel);
+}
+
+function formatDurationMs(ms) {
+    if (!Number.isFinite(Number(ms)) || ms <= 0) return "—";
+    const seconds = Number(ms) / 1000;
+    if (seconds < 60) return `${seconds.toFixed(1)}s`;
+    const mins = Math.floor(seconds / 60);
+    const rem = seconds - mins * 60;
+    return `${mins}m ${rem.toFixed(1)}s`;
+}
+
+function attachStatusDisplay(node) {
+    const root = document.createElement("section");
+    root.className = "tela-tool";
+    const head = make("div", root);
+    head.className = "tela-tool-head";
+    const title = make("span", head, "Render Info");
+    title.className = "tela-tool-title";
+    const badges = make("div", head);
+    badges.className = "tela-badges";
+    const modeBadge = make("span", badges, "");
+    modeBadge.className = "tela-badge";
+    modeBadge.hidden = true;
+    const stateBadge = make("span", badges, "Idle");
+    stateBadge.className = "tela-badge";
+    const copyBtn = make("button", badges, "Copy JSON");
+    copyBtn.style.padding = "2px 7px";
+    copyBtn.style.fontSize = "11px";
+    copyBtn.disabled = true;
+
+    const progress = make("progress", root);
+    progress.className = "tela-progress";
+    progress.hidden = true;
+
+    const msg = make("p", root, "Connect Render Info from Tela H3 Sampler to inspect status, plan, resources, and warnings.");
+    msg.className = "tela-tool-msg";
+
+    const kv = make("div", root);
+    kv.className = "tela-kv";
+    const kvRow = label => {
+        const k = make("span", kv, label);
+        k.className = "tela-kv-k";
+        const v = make("span", kv, "—");
+        v.className = "tela-kv-v";
+        return v;
+    };
+    const modelVal = kvRow("Model");
+    const engineVal = kvRow("Engine");
+    const clipVal = kvRow("Output");
+    const sampleVal = kvRow("Sampler");
+    const timeVal = kvRow("Elapsed");
+
+    const resources = make("pre", root, "");
+    resources.className = "tela-status-box";
+    resources.hidden = true;
+
+    const windows = make("details", root);
+    windows.className = "tela-status-details";
+    windows.hidden = true;
+    windows.open = true;
+    const windowSummary = make("summary", windows, "Windows");
+    const windowRows = table(windows, ["#", "Frames", "Overlap", "Prompt"]);
+    windowRows.parentElement.className = "tela-status-table";
+
+    const warnings = make("div", root);
+    warnings.style.display = "flex";
+    warnings.style.flexDirection = "column";
+    warnings.style.gap = "3px";
+
+    const setState = (text, tone = "") => {
+        stateBadge.textContent = text;
+        stateBadge.className = "tela-badge" + (tone ? " " + tone : "");
+    };
+    const panel = {
+        run: null,
+        lastSummary: null,
+        modeBadge,
+        setState,
+        progress,
+        msg,
+        modelVal,
+        engineVal,
+        clipVal,
+        sampleVal,
+        timeVal,
+        resources,
+        windows,
+        windowSummary,
+        windowRows,
+        warnings,
+        copyBtn,
+    };
+    copyBtn.addEventListener("click", async () => {
+        if (!panel.lastSummary) return;
+        try {
+            await navigator.clipboard.writeText(JSON.stringify(panel.lastSummary, null, 2));
+            copyBtn.textContent = "Copied";
+            setTimeout(() => { copyBtn.textContent = "Copy JSON"; }, 1200);
+        } catch {
+            copyBtn.textContent = "Copy failed";
+            setTimeout(() => { copyBtn.textContent = "Copy JSON"; }, 1200);
+        }
+    });
+    statusPanels.set(node, panel);
+    node.addDOMWidget("tela_render_info", "section", root, {
+        serialize: false, hideOnZoom: true, getMinHeight: () => 280,
+    });
+    node.setSize?.([Math.max(node.size?.[0] ?? 0, 440), Math.max(node.size?.[1] ?? 0, 340)]);
+}
+
+function renderStatusPlan(panel, plan, engine, gpu) {
+    if (!plan) return;
+    if (engine) panel.engineVal.textContent = `v${engine}${gpu ? ` · ${gpu}` : ""}`;
+    const lines = [
+        `VRAM  ${gb(plan.gpu_mib)} / ${gb(plan.vram_cap_mib)} GiB cap (${gb(plan.available_vram_mib)} GiB free)`,
+        `RAM   ${gb(plan.ram_mib)} / ${gb(plan.host_cap_mib)} GiB avail after reserve`,
+    ];
+    if (plan.stages_mib) {
+        const stages = Object.entries(plan.stages_mib).map(([name, size]) => `${name} ${gb(size)}`);
+        lines.push(`Peak group RAM (GiB) · ${stages.join(" / ")}`);
+    }
+    if (plan.gpu_stages_mib) {
+        const stages = Object.entries(plan.gpu_stages_mib).map(([name, size]) => `${name} ${gb(size)}`);
+        lines.push(`VRAM stages (GiB)    · ${stages.join(" / ")}`);
+    }
+    if (plan.disk_mib != null) lines.push(`Disk estimate        · ${gb(plan.disk_mib)} GiB`);
+    panel.resources.textContent = lines.join("\n");
+    panel.resources.hidden = false;
+    const list = plan.windows ?? [];
+    panel.windowSummary.textContent = `${list.length} window(s) · ${plan.blend} blend · ${plan.groups ?? 1} group(s) · ${plan.output ?? "images"}`;
+    panel.windowRows.replaceChildren();
+    for (const [index, item] of list.entries()) {
+        row(panel.windowRows, [index + 1, `${item.start}–${item.end - 1}`, item.overlap, item.prompt]);
+    }
+    panel.windows.hidden = !list.length;
+}
+
+function formatModeBadge(info) {
+    if (!info?.mode) return "";
+    const parts = [info.mode + (info.controlnet ? " + ControlNet" : "")];
+    if (info.audio_mode === "none") parts.push("no audio");
+    const skipped = Object.values(info.dropped_references ?? {}).reduce((sum, n) => sum + (Number(n) || 0), 0);
+    if (skipped > 0) parts.push(`${skipped} ref skipped`);
+    if (info.capability) parts.push(info.capability);
+    return parts.join(" · ");
+}
+
+function renderStatusSummary(panel, summary) {
+    if (!summary || typeof summary !== "object") return;
+    panel.lastSummary = summary;
+    panel.copyBtn.disabled = false;
+    panel.progress.hidden = true;
+    panel.setState("Done", "ok");
+    const modeText = formatModeBadge(summary);
+    panel.modeBadge.hidden = !modeText;
+    panel.modeBadge.textContent = modeText;
+    if (summary.checkpoint) panel.modelVal.textContent = summary.checkpoint;
+    if (summary.engine) panel.engineVal.textContent = `v${summary.engine}${summary.gpu ? ` · ${summary.gpu}` : ""}`;
+    const dims = summary.width && summary.height ? `${summary.width}×${summary.height}` : "";
+    const frames = summary.frames ?? summary.plan?.input_frames;
+    const outKind = summary.plan?.output ? ` · ${summary.plan.output}` : "";
+    panel.clipVal.textContent = [dims, frames ? `${frames}f` : ""].filter(Boolean).join(" · ") + outKind || "—";
+    const samplerParts = [summary.sampler, summary.scheduler, summary.step_count != null ? `${summary.step_count} steps` : "", summary.seed != null ? `seed ${summary.seed}` : ""].filter(Boolean);
+    panel.sampleVal.textContent = samplerParts.join(" · ") || "—";
+    const elapsedParts = [formatDurationMs(summary.worker_ms)];
+    if (summary.startup_ms) elapsedParts.push(`init ${formatDurationMs(summary.startup_ms)}`);
+    panel.timeVal.textContent = elapsedParts.join(" · ");
+    if (summary.plan) {
+        renderStatusPlan(panel, summary.plan, summary.engine, summary.gpu);
+        const resumed = summary.resumed ? ` · ${summary.resumed} resumed` : "";
+        panel.msg.className = "tela-tool-msg";
+        panel.msg.textContent = `Completed ${summary.plan.input_frames} frames across ${summary.plan.groups ?? 1} group(s)${resumed}.`;
+    }
+    if (summary.min_free_mib?.ram != null) {
+        const free = summary.min_free_mib;
+        panel.resources.textContent += `\nMin free observed    · RAM ${gb(free.ram)} / VRAM ${gb(free.vram)} GiB`;
+        panel.resources.hidden = false;
+    }
+    if (summary.latent_archive) {
+        panel.resources.textContent += `\nLatent archive       · output/${summary.latent_archive}`;
+        panel.resources.hidden = false;
+    }
+    panel.warnings.replaceChildren();
+    for (const warning of summary.warnings ?? []) {
+        const item = make("p", panel.warnings, `⚠ ${warning}`);
+        item.className = "tela-tool-msg warn";
+    }
+}
+
+function updateStatusPanels(event) {
+    const eventNode = findGraphNode(event.node);
+    for (const graph of allGraphs()) {
+        for (const node of graph._nodes ?? []) {
+            const panel = statusPanels.get(node);
+            const sourceNode = panel ? resolveInputNode(node, 0) : null;
+            if (!panel || !sourceNode) continue;
+            if (eventNode ? sourceNode !== eventNode : String(sourceNode.id) !== String(event.node)) continue;
+            if (event.phase === "start") {
+                panel.run = event.run;
+                panel.warnings.replaceChildren();
+                panel.resources.hidden = true;
+                panel.resources.textContent = "";
+                panel.windows.hidden = true;
+                panel.modeBadge.hidden = true;
+                panel.modelVal.textContent = event.checkpoint || "—";
+                panel.timeVal.textContent = "Running…";
+                panel.progress.hidden = false;
+                panel.progress.removeAttribute("value");
+                panel.setState("Running", "warn");
+                panel.msg.className = "tela-tool-msg";
+                panel.msg.textContent = "Planning render…";
+                continue;
+            }
+            if (panel.run != null && event.run != null && panel.run !== event.run) continue;
+            if (event.mode) {
+                const modeText = formatModeBadge(event);
+                panel.modeBadge.hidden = !modeText;
+                panel.modeBadge.textContent = modeText;
+            }
+            if (event.phase === "resources") {
+                panel.msg.textContent = "Checking engine and available VRAM/RAM…";
+            } else if (["download", "extract", "verify"].includes(event.phase)) {
+                panel.setState(event.phase === "download" ? "Downloading" : "Preparing", "warn");
+                panel.msg.textContent = engineLabel(event);
+                panel.progress.hidden = false;
+                if (event.phase === "download" && event.total) panel.progress.value = Math.min(1, event.bytes / event.total);
+                else panel.progress.removeAttribute("value");
+            } else if (event.phase === "mode") {
+                continue;
+        } else if (event.phase === "plan") {
+            renderStatusPlan(panel, event.plan, event.engine, event.gpu);
+            panel.clipVal.textContent = `${event.plan.input_frames}f · ${event.plan.output}`;
+            panel.msg.textContent = `Planned ${event.plan.input_frames} frames · ${event.plan.windows?.length ?? 1} window(s) · ${event.plan.groups ?? 1} group(s)`;
+        } else if (event.phase === "group") {
+            panel.setState(`Group ${event.group}/${event.groups}`, "warn");
+            panel.msg.textContent = `Rendering group ${event.group} of ${event.groups}…`;
+        } else if (event.phase === "encode" || event.phase === "decode" || event.phase === "output") {
+            const labels = { encode: "Encoding", decode: "Decoding", output: "Writing" };
+            panel.setState(labels[event.phase], "warn");
+            panel.msg.textContent = `${labels[event.phase]}…`;
+        } else if (event.phase === "step") {
+            panel.setState("Sampling", "warn");
+            panel.progress.hidden = false;
+            if (event.total) panel.progress.value = Math.min(1, (event.index + 1) / event.total);
+            const win = event.joint ? `Joint (${event.windows} windows) · ` : event.windows > 1 ? `Window ${event.window}/${event.windows} · ` : "";
+            const stepText = event.step != null && event.steps ? `Step ${event.step}/${event.steps}` : `${event.index + 1}/${event.total}`;
+            const seconds = Number.isFinite(event.ms) ? event.ms / 1000 : event.seconds;
+            const speed = Number.isFinite(seconds) ? ` · ${seconds.toFixed(2)}s` : "";
+            panel.msg.textContent = `${win}${stepText}${speed}`;
+        } else if (event.phase === "warning") {
+            const item = make("p", panel.warnings, `⚠ ${event.message}`);
+            item.className = "tela-tool-msg warn";
+        } else if (event.phase === "cancelled") {
+            panel.progress.hidden = true;
+            panel.setState("Cancelled", "warn");
+            panel.msg.className = "tela-tool-msg warn";
+            panel.msg.textContent = "Render cancelled.";
+            } else if (event.phase === "error") {
+                panel.progress.hidden = true;
+                panel.setState("Error", "err");
+                panel.msg.className = "tela-tool-msg err";
+                panel.msg.textContent = event.message || "Render failed.";
+            }
+        }
+    }
 }
 
 function attachPreview(node) {
@@ -1315,19 +2117,42 @@ function showWindowReferences(windows) {
 
 api.addEventListener(eventName, ({ detail }) => {
     updateViewers(detail);
+    updateStatusPanels(detail);
     if (detail.phase === "references") showWindowReferences(detail.windows);
-    const node = app.graph?.getNodeById(detail.node);
+    if (detail.phase === "vram" && detail.total) {
+        for (const candidate of app.graph?._nodes ?? []) {
+            memoryPanels.get(candidate)?.setMemory?.(detail.total);
+        }
+    }
+    const node = findGraphNode(detail.node);
     const panel = panels.get(node);
     if (!panel) return;
     if (detail.phase === "start") {
         panel.run = detail.run;
         return;
     }
-    if (panel.run !== detail.run) return;
+    if (panel.run != null && detail.run != null && panel.run !== detail.run) return;
     if (detail.phase === "vram") {
         panel.setMemory?.(detail.total);
     } else if (detail.phase === "steps") {
-        panel.setSteps?.(detail.steps);
+        panel.setSteps?.(detail.steps, "runtime-custom");
+    } else if (detail.phase === "step" && detail.steps != null) {
+        panel.setSteps?.(detail.steps, "runtime");
+    } else if (detail.step_count != null) {
+        panel.setSteps?.(detail.step_count, "runtime");
+    }
+});
+
+api.addEventListener("executed", ({ detail }) => {
+    const target = findGraphNode(detail?.display_node ?? detail?.node);
+    const summary = detail?.output?.tela?.[0];
+    if (summary?.step_count != null) {
+        panels.get(target)?.setSteps?.(summary.step_count, "runtime");
+    }
+    const statusSummary = detail?.output?.tela_status?.[0];
+    if (statusSummary) {
+        const panel = statusPanels.get(target);
+        if (panel) renderStatusSummary(panel, statusSummary);
     }
 });
 
@@ -1818,170 +2643,402 @@ function attachEngineManager(node) {
         v.className = "tela-kv-v";
         return v;
     };
-    const versionVal = kvRow("Version");
+    const versionVal = kvRow("Current");
+    const latestVal = kvRow("Latest");
+    const cudaVal = kvRow("CUDA");
     const gpuVal = kvRow("GPU");
     const pathVal = kvRow("Path");
 
-    const progress = make("div", root);
+    const progress = make("progress", root);
     progress.className = "tela-progress";
+    progress.setAttribute("aria-label", "Tela download");
     progress.hidden = true;
-    const progressBar = make("div", progress);
-    progressBar.className = "tela-progress-bar";
 
     const msg = make("p", root, "");
     msg.className = "tela-tool-msg";
 
-    const pathBox = make("div", root);
-    pathBox.className = "tela-path-box";
-    make("label", pathBox, "Server engine override");
-    const pathRow = make("div", pathBox);
-    pathRow.className = "tela-path-row";
-    const pathInput = make("input", pathRow);
-    pathInput.type = "text";
-    pathInput.placeholder = "Configure TELA_EXECUTABLE on the server";
-    pathInput.readOnly = true;
-    pathInput.addEventListener("mousedown", event => event.stopPropagation());
-    const fileInput = make("input", pathBox);
+    const transferRow = make("div", root);
+    transferRow.className = "tela-tool-actions";
+    transferRow.hidden = true;
+    const pauseBtn = make("button", transferRow, "Pause");
+    const resumeBtn = make("button", transferRow, "Resume");
+    resumeBtn.className = "primary";
+    const cancelBtn = make("button", transferRow, "Cancel Download");
+    cancelBtn.className = "danger";
+
+    const picker = make("div", root);
+    picker.className = "tela-path-row";
+    const select = make("select", picker);
+    select.setAttribute("aria-label", "Tela engine version");
+    select.addEventListener("pointerdown", event => event.stopPropagation());
+    const variantSelect = make("select", picker);
+    variantSelect.className = "tela-variant-select";
+    variantSelect.setAttribute("aria-label", "CUDA build variant");
+    variantSelect.addEventListener("pointerdown", event => event.stopPropagation());
+    make("option", variantSelect, "CUDA: Auto").value = "auto";
+    make("option", variantSelect, "cu128").value = "cu128";
+    make("option", variantSelect, "cu134").value = "cu134";
+    const installBtn = make("button", picker, "Install & Switch");
+    installBtn.className = "primary";
+
+    const cudaWarn = make("p", root, "");
+    cudaWarn.className = "tela-tool-msg warn";
+    cudaWarn.hidden = true;
+    const notice = make("p", root);
+    notice.className = "tela-tool-msg";
+
+    const localGroup = make("div", root);
+    localGroup.className = "tela-local-group";
+    const localLabel = make("label", localGroup, "Local archive (.zip / .tar.gz) or server engine path");
+    localLabel.className = "tela-section-label";
+    const uploadRow = make("div", localGroup);
+    uploadRow.className = "tela-tool-actions";
+    const browseBtn = make("button", uploadRow, "Import Local .zip / .tar.gz");
+    const checkBtn = make("button", uploadRow, "Refresh Versions");
+    const uploadHint = make("p", localGroup, "");
+    uploadHint.className = "tela-tool-msg";
+    uploadHint.hidden = true;
+    const localRow = make("div", localGroup);
+    localRow.className = "tela-path-row";
+    const localPath = make("input", localRow);
+    localPath.placeholder = "Paste absolute path (.zip, folder, or tela executable)";
+    localPath.setAttribute("aria-label", "Local Tela engine path");
+    localPath.addEventListener("pointerdown", event => event.stopPropagation());
+    localPath.addEventListener("keydown", event => event.stopPropagation());
+    const chooseBtn = make("button", localRow, "Browse…");
+    const loadBtn = make("button", localRow, "Load");
+    const fileInput = make("input", root);
     fileInput.type = "file";
     fileInput.accept = ".zip,.tar.gz,.tgz";
     fileInput.hidden = true;
-    const browseBtn = make("button", pathRow, "Upload Official Archive");
-    browseBtn.type = "button";
-    browseBtn.hidden = true;
-
-    const actions = make("div", root);
-    actions.className = "tela-tool-actions";
-    const checkBtn = make("button", actions, "Check Engine");
-    checkBtn.type = "button";
-    const installBtn = make("button", actions, "Auto Install");
-    installBtn.type = "button";
 
     const setBadge = (text, tone = "") => {
         badge.textContent = text;
         badge.className = "tela-badge" + (tone ? " " + tone : "");
     };
 
-    let canUpgrade = false;
-
-    const renderReport = report => {
-        browseBtn.hidden = !report.allow_upload;
-        msg.className = "tela-tool-msg";
-        progress.hidden = true;
-        if (typeof report.custom_path === "string" && document.activeElement !== pathInput) {
-            pathInput.value = report.custom_path;
-        }
-        if (report.phase === "ready") {
-            canUpgrade = Boolean(report.update_available);
-            if (canUpgrade && report.target_version) {
-                setBadge(`Update · v${report.version} → v${report.target_version}`, "warn");
-                installBtn.textContent = `Update to ${report.target_version}`;
-                installBtn.classList.add("primary");
-            } else {
-                setBadge(`Ready · v${report.version}`, "ok");
-                installBtn.textContent = "Auto Install";
-                installBtn.classList.remove("primary");
+    let current = {};
+    let catalog = { available: [] };
+    let checkingVersions = false;
+    let busy = false;
+    let activePhase = "idle";
+    let actionIntent = null;
+    const activeCuda = () => catalog.cuda || current.cuda || null;
+    const selectedVariantParam = () => (variantSelect.value && variantSelect.value !== "auto") ? variantSelect.value : undefined;
+    const renderPausedBar = () => {
+        const paused = current.paused;
+        const downloading = activePhase === "download";
+        transferRow.hidden = !downloading && !paused;
+        pauseBtn.hidden = !downloading;
+        pauseBtn.disabled = !downloading || actionIntent !== null;
+        resumeBtn.hidden = downloading || !paused;
+        resumeBtn.disabled = busy || !paused || current.locked || current.downloads === false;
+        cancelBtn.hidden = !downloading && !paused;
+        cancelBtn.disabled = (!downloading && busy) || (downloading && actionIntent === "cancel");
+        cancelBtn.textContent = downloading ? "Cancel" : "Discard Partial";
+        if (!busy && paused) {
+            progress.hidden = false;
+            if (paused.total) progress.value = Math.min(1, paused.bytes / paused.total);
+            else progress.removeAttribute("value");
+            if (resumeBtn.textContent !== `Resume v${paused.version}`) {
+                resumeBtn.textContent = `Resume v${paused.version}`;
             }
-            versionVal.textContent = `Tela ${report.version} (ABI v${report.abi})`;
-            const totalGb = report.vram_total_mib ? ` / ${gb(report.vram_total_mib)} GB` : "";
-            gpuVal.textContent = `${report.gpu} · ${gb(report.vram_mib)} GB${totalGb} free`;
-            pathVal.textContent = report.executable || "—";
-            msg.textContent = canUpgrade && report.target_version
-                ? `Tela ${report.target_version} is available. Click Update to install it.`
-                : "";
-        } else if (report.phase === "missing") {
-            canUpgrade = false;
-            installBtn.textContent = "Auto Install";
-            installBtn.classList.add("primary");
-            setBadge("Not Found", "warn");
-            versionVal.textContent = "—";
-            gpuVal.textContent = "—";
-            pathVal.textContent = report.install_dir ? `${report.install_dir}` : "—";
-            msg.textContent = report.message || "Use Auto Install or configure TELA_EXECUTABLE on the server.";
-        } else if (["download", "extract", "verify"].includes(report.phase)) {
-            setBadge(report.phase === "download" ? "Downloading" : report.phase === "extract" ? "Extracting" : "Verifying", "warn");
-            msg.textContent = engineLabel(report);
-            if (report.phase === "download" && report.total) {
-                progress.hidden = false;
-                progressBar.style.width = `${Math.min(100, Math.round(100 * report.bytes / report.total))}%`;
-            }
-        } else {
-            canUpgrade = false;
-            installBtn.textContent = "Auto Install";
-            installBtn.classList.remove("primary");
-            setBadge("Error", "err");
-            msg.className = "tela-tool-msg err";
-            msg.textContent = report.message || "Engine check failed.";
+        } else if (!busy) {
+            progress.hidden = true;
         }
     };
+    const syncCudaDisplay = () => {
+        const cuda = activeCuda();
+        if (!cuda) return;
+        const autoOpt = variantSelect.options[0];
+        if (autoOpt) autoOpt.textContent = `Auto (${cuda.detected_variant || cuda.variant})`;
+        if (cuda.locked) variantSelect.value = cuda.variant;
+        cudaVal.textContent = formatCudaLabel(cuda);
+        cudaWarn.textContent = cuda.warning || "";
+        cudaWarn.hidden = !cuda.warning;
+    };
+    const syncControls = () => {
+        const cuda = activeCuda();
+        const installed = current.installed?.includes(select.value);
+        const recordedVariant = current.installed_variants?.[select.value];
+        const requestedVariant = selectedVariantParam();
+        const variantDiffers = Boolean(installed && requestedVariant && recordedVariant && requestedVariant !== recordedVariant);
+        const pausedMatch = current.paused && current.paused.version === select.value && (!requestedVariant || current.paused.variant === requestedVariant);
+        const active = current.version === select.value && !variantDiffers;
+        installBtn.textContent = active ? "Active" : pausedMatch ? "Resume" : variantDiffers ? `Install ${requestedVariant}` : installed ? "Switch" : "Install & Switch";
+        installBtn.disabled = busy || !select.value || active || current.locked || ((!installed || variantDiffers) && current.downloads === false);
+        select.disabled = busy || !select.value;
+        variantSelect.disabled = busy || checkingVersions || current.locked || Boolean(cuda?.locked);
+        variantSelect.title = cuda?.locked ? "Locked by TELA_CUDA environment variable on the server." : "Choose host CUDA build (auto detects host NVIDIA driver CUDA version).";
+        const canUpload = Boolean(current.allow_upload);
+        const canLocal = Boolean(current.allow_local);
+        browseBtn.disabled = busy || current.locked || !canUpload;
+        browseBtn.title = current.locked
+            ? "Disabled because TELA_EXECUTABLE locks the engine on the server."
+            : canUpload
+                ? "Upload an official Tela .zip or .tar.gz archive from your computer."
+                : "Uploads are disabled on the server (TELA_ALLOW_ENGINE_UPLOAD=0). Restart ComfyUI if you just updated the node.";
+        localRow.hidden = !canLocal;
+        localPath.disabled = chooseBtn.disabled = busy || current.locked || !canLocal;
+        loadBtn.disabled = busy || current.locked || !canLocal || !localPath.value.trim();
+        const hints = [];
+        if (current.phase && !canUpload && !current.locked) hints.push("Uploads disabled on the server (TELA_ALLOW_ENGINE_UPLOAD=0). If you just updated the node, restart ComfyUI.");
+        else if (canUpload) hints.push("Click Import or drag & drop an official Tela .zip / .tar.gz / .tgz file here.");
+        if (current.phase && !canLocal && canUpload) hints.push("Server-side path browsing is only enabled on localhost.");
+        uploadHint.textContent = hints.join(" ");
+        uploadHint.hidden = !uploadHint.textContent;
+        checkBtn.disabled = busy || checkingVersions;
+        notice.textContent = [current.locked ? "Switching locked by TELA_EXECUTABLE."
+            : current.downloads === false ? "Downloads disabled by TELA_AUTO_DOWNLOAD." : "",
+            catalog.warning, catalog.asset ? `Package: ${catalog.asset}` : ""].filter(Boolean).join("\n");
+        notice.hidden = !notice.textContent;
+        syncCudaDisplay();
+        renderPausedBar();
+    };
+    select.addEventListener("change", syncControls);
+    localPath.addEventListener("input", syncControls);
 
-    const runAction = async (buttons, fn) => {
-        for (const b of buttons) b.disabled = true;
+    const updateVersions = (preferred = "") => {
+        const installed = current.installed || [];
+        const variants = current.installed_variants || {};
+        const versions = [...new Set([...(catalog.available || []), ...installed, current.version].filter(Boolean))];
+        versions.sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
+        select.replaceChildren();
+        for (const version of versions) {
+            const vTag = variants[version] ? ` · ${variants[version]}` : "";
+            const paused = current.paused?.version === version;
+            const pausedPct = paused && current.paused.total ? ` ${Math.round(100 * current.paused.bytes / current.paused.total)}%` : "";
+            const state = version === current.version ? `Active${vTag}`
+                : paused ? `Paused${pausedPct}`
+                    : installed.includes(version) ? `Installed${vTag}` : "Download";
+            make("option", select, `v${version} · ${state}`).value = version;
+        }
+        if (versions.includes(preferred)) select.value = preferred;
+        latestVal.textContent = checkingVersions ? "Checking…" : catalog.latest ? `v${catalog.latest}${catalog.warning ? " (cached)" : ""}` : "Unavailable";
+        if (!checkingVersions && catalog.available?.length && catalog.latest !== catalog.available[0]) {
+            latestVal.textContent += ` · Installable v${catalog.available[0]}`;
+        }
+        syncControls();
+    };
+
+    const fetchCatalog = (refresh = false) => {
+        latestVal.textContent = "Checking…";
+        checkingVersions = true;
+        syncControls();
+        const params = new URLSearchParams();
+        if (refresh) params.set("refresh", "1");
+        const variant = selectedVariantParam();
+        if (variant) params.set("variant", variant);
+        const query = params.toString();
+        return request("engine/versions" + (query ? `?${query}` : ""))
+            .catch(error => ({ ...catalog, warning: error.message }))
+            .then(result => {
+                checkingVersions = false;
+                catalog = result;
+                updateVersions(select.value === current.version ? "" : select.value);
+            });
+    };
+    variantSelect.addEventListener("change", () => fetchCatalog(false));
+
+    const monitor = async report => {
+        while (["prepare", "download", "extract", "verify", "upload"].includes(report.phase)) {
+            activePhase = report.phase;
+            setBadge({ prepare: "Checking", download: actionIntent === "pause" ? "Pausing…" : actionIntent === "cancel" ? "Cancelling…" : "Downloading", extract: "Extracting", verify: "Verifying", upload: "Uploading" }[report.phase], "warn");
+            msg.className = "tela-tool-msg";
+            msg.textContent = engineLabel(report);
+            progress.hidden = !["download", "upload"].includes(report.phase);
+            if (!progress.hidden) {
+                if (report.total) {
+                    progress.value = Math.min(1, report.bytes / report.total);
+                    msg.textContent += ` · ${mb(report.bytes)} / ${mb(report.total)} MiB`;
+                } else {
+                    progress.removeAttribute("value");
+                }
+            }
+            renderPausedBar();
+            await new Promise(resolve => setTimeout(resolve, 450));
+            report = await request("engine?progress=1");
+        }
+        activePhase = "idle";
+        const preferred = current.version !== report.version && current.phase && report.version ? report.version : select.value;
+        current = report;
+        const activeVar = report.version && report.installed_variants?.[report.version] ? ` · ${report.installed_variants[report.version]}` : "";
+        versionVal.textContent = report.version ? `v${report.version}${activeVar}${report.abi ? " · ABI " + report.abi : ""}` : "—";
+        gpuVal.textContent = report.gpu ? `${report.gpu} · ${gb(report.vram_mib)} / ${gb(report.vram_total_mib)} GB free` : "—";
+        pathVal.textContent = report.executable || report.custom_path || report.install_dir || "—";
+        if (report.paused_state || (report.paused && report.phase === "missing")) {
+            setBadge("Paused", "warn");
+            msg.className = "tela-tool-msg warn";
+            msg.textContent = engineLabel({ phase: "paused", ...report.paused });
+        } else if (report.phase === "ready") {
+            setBadge("Ready", "ok");
+            msg.className = report.paused ? "tela-tool-msg warn" : "tela-tool-msg";
+            msg.textContent = report.paused ? engineLabel({ phase: "paused", ...report.paused }) : (report.message || "");
+        } else if (report.phase === "missing") {
+            setBadge("Not Found", "warn");
+            msg.className = "tela-tool-msg";
+            msg.textContent = report.message || "";
+        } else {
+            setBadge("Error", "err");
+            msg.className = "tela-tool-msg err";
+            msg.textContent = report.message || "";
+        }
+        updateVersions(preferred);
+    };
+
+    const runAction = async fn => {
+        busy = true;
+        actionIntent = null;
+        syncControls();
         msg.className = "tela-tool-msg";
+        msg.textContent = "";
         try {
             await fn();
         } catch (error) {
+            if (error.paused !== undefined) current = { ...current, paused: error.paused };
             setBadge("Error", "err");
             msg.className = "tela-tool-msg err";
             msg.textContent = error.message;
         } finally {
-            for (const b of buttons) b.disabled = false;
+            activePhase = "idle";
+            busy = false;
+            syncControls();
         }
     };
-
-    const allBtns = [browseBtn, checkBtn, installBtn];
-    const check = () => runAction(allBtns, async () => {
-        setBadge("Checking...", "warn");
-        renderReport(await request("engine"));
+    const startInstall = (version, variant) => runAction(async () => {
+        const body = { version };
+        if (variant && variant !== "auto") body.variant = variant;
+        await monitor(await request("engine", body));
+        if (actionIntent || current.paused_state) return;
+        if (current.version !== version) throw new Error(current.message || "The selected version did not activate.");
     });
-    checkBtn.addEventListener("click", check);
+    const check = (refresh = false) => runAction(async () => {
+        setBadge("Checking…", "warn");
+        fetchCatalog(refresh);
+        await monitor(await request("engine"));
+    });
+    checkBtn.addEventListener("click", () => check(true));
+    installBtn.addEventListener("click", () => startInstall(select.value, selectedVariantParam()));
+    resumeBtn.addEventListener("click", () => {
+        const paused = current.paused;
+        if (!paused) return;
+        startInstall(paused.version, paused.variant || selectedVariantParam());
+    });
+    pauseBtn.addEventListener("click", async () => {
+        if (activePhase !== "download" || actionIntent) return;
+        actionIntent = "pause";
+        pauseBtn.disabled = true;
+        setBadge("Pausing…", "warn");
+        try {
+            await request("engine/pause", {});
+        } catch (error) {
+            actionIntent = null;
+            msg.className = "tela-tool-msg err";
+            msg.textContent = error.message;
+            renderPausedBar();
+        }
+    });
+    cancelBtn.addEventListener("click", async () => {
+        if (activePhase === "download") {
+            actionIntent = "cancel";
+            cancelBtn.disabled = pauseBtn.disabled = true;
+            setBadge("Cancelling…", "warn");
+            try {
+                await request("engine/cancel", {});
+            } catch (error) {
+                actionIntent = null;
+                msg.className = "tela-tool-msg err";
+                msg.textContent = error.message;
+                renderPausedBar();
+            }
+            return;
+        }
+        const paused = current.paused;
+        if (!paused) return;
+        await runAction(async () => {
+            await monitor(await request("engine/cancel", { version: paused.version, asset: paused.asset }));
+        });
+    });
+    chooseBtn.addEventListener("click", () => runAction(async () => {
+        const result = await request("engine/browse", {});
+        if (result.path) {
+            localPath.value = result.path;
+            msg.textContent = "Click Load to verify and activate this engine.";
+        }
+    }));
+    loadBtn.addEventListener("click", () => runAction(async () => {
+        setBadge("Loading…", "warn");
+        await monitor(await request("engine", { path: localPath.value.trim() }));
+    }));
+    const uploadArchiveFile = file => {
+        if (!file || busy || current.locked || !current.allow_upload) return;
+        runAction(async () => {
+            activePhase = "upload";
+            setBadge("Uploading", "warn");
+            progress.hidden = false;
+            progress.value = 0;
+            msg.textContent = `Uploading ${file.name}…`;
+            const form = new FormData();
+            form.append("file", file, file.name);
+            const result = await new Promise((resolve, reject) => {
+                const xhr = new XMLHttpRequest();
+                xhr.open("POST", api.apiURL("/comfy-tela/engine/upload"));
+                xhr.upload.onprogress = event => {
+                    if (event.lengthComputable && event.total > 0) {
+                        const ratio = Math.min(1, event.loaded / event.total);
+                        progress.value = ratio;
+                        msg.textContent = `Uploading ${file.name} · ${Math.round(ratio * 100)}% · ${mb(event.loaded)} / ${mb(event.total)} MiB`;
+                        if (event.loaded >= event.total) {
+                            setBadge("Verifying", "warn");
+                            progress.removeAttribute("value");
+                            msg.textContent = `Verifying and extracting ${file.name}…`;
+                        }
+                    }
+                };
+                xhr.onload = () => {
+                    let parsed = {};
+                    try { parsed = JSON.parse(xhr.responseText || "{}"); } catch {}
+                    if (xhr.status >= 200 && xhr.status < 300) resolve(parsed);
+                    else reject(new Error(parsed.message || `HTTP ${xhr.status}`));
+                };
+                xhr.onerror = () => reject(new Error("Network error while uploading archive."));
+                xhr.send(form);
+            });
+            activePhase = "idle";
+            await monitor(result);
+        });
+    };
     browseBtn.addEventListener("click", () => {
         fileInput.value = "";
         fileInput.click();
     });
     fileInput.addEventListener("change", () => {
-        const file = fileInput.files?.[0];
-        if (!file) return;
-        const lower = file.name.toLowerCase();
-        const isArchive = lower.endsWith(".zip") || lower.endsWith(".tar.gz") || lower.endsWith(".tgz");
-        if (isArchive) {
-            runAction(allBtns, async () => {
-                setBadge("Installing...", "warn");
-                msg.textContent = `Extracting and verifying ${file.name}...`;
-                const form = new FormData();
-                form.append("file", file, file.name);
-                const response = await api.fetchApi("/comfy-tela/engine/upload", { method: "POST", body: form });
-                const result = await response.json();
-                if (!response.ok) throw new Error(result.message || `HTTP ${response.status}`);
-                renderReport(result);
-            });
-            return;
-        }
-        setBadge("Archive Needed", "warn");
-        msg.textContent = "Choose the official Tela archive for this server platform.";
+        uploadArchiveFile(fileInput.files?.[0]);
     });
-    installBtn.addEventListener("click", () => runAction(allBtns, async () => {
-        setBadge("Installing...", "warn");
-        let finished = false;
-        const timer = setInterval(async () => {
-            try {
-                const status = await request("engine?progress=1");
-                if (!finished) renderReport(status);
-            } catch {
-                // Terminal error is returned by POST /engine.
-            }
-        }, 550);
-        try {
-            renderReport(await request("engine", canUpgrade ? { upgrade: true } : {}));
-        } finally {
-            finished = true;
-            clearInterval(timer);
-        }
-    }));
+    for (const evt of ["dragenter", "dragover"]) {
+        localGroup.addEventListener(evt, event => {
+            if (!current.allow_upload || busy || current.locked) return;
+            event.preventDefault();
+            event.stopPropagation();
+            localGroup.classList.add("drag-over");
+        });
+    }
+    for (const evt of ["dragleave", "drop"]) {
+        localGroup.addEventListener(evt, event => {
+            event.preventDefault();
+            event.stopPropagation();
+            localGroup.classList.remove("drag-over");
+        });
+    }
+    localGroup.addEventListener("drop", event => {
+        const file = event.dataTransfer?.files?.[0];
+        if (file) uploadArchiveFile(file);
+    });
 
     node.addDOMWidget("tela_engine_manager", "section", root, {
-        serialize: false, hideOnZoom: true, getMinHeight: () => 275,
+        serialize: false, hideOnZoom: true, getMinHeight: () => 440,
     });
-    node.setSize?.([Math.max(node.size?.[0] ?? 0, 420), Math.max(node.size?.[1] ?? 0, 320)]);
+    node.setSize?.([Math.max(node.size?.[0] ?? 0, 500), Math.max(node.size?.[1] ?? 0, 490)]);
     check();
 }
 
@@ -2123,22 +3180,42 @@ function attachModelInspector(node) {
 app.registerExtension({
     name: "ComfyTela.H3Sampler",
     afterConfigureGraph() {
-        for (const node of app.graph?._nodes ?? []) {
-            if (node.comfyClass === nodeId || node.type === nodeId) {
-                panels.get(node)?.syncSigmas?.();
+        for (const graph of allGraphs()) {
+            for (const node of graph._nodes ?? []) {
+                if (node.comfyClass === nodeId || node.type === nodeId) {
+                    panels.get(node)?.syncSigmas?.();
+                }
             }
         }
     },
     nodeCreated(node) {
-        if (node.comfyClass === nodeId || node.type === nodeId) attach(node);
-        if (node.comfyClass === previewId || node.type === previewId) attachPreview(node);
-        if (node.comfyClass === windowId || node.type === windowId) attachWindow(node);
-        if (node.comfyClass === loraLoaderId || node.type === loraLoaderId) attachLoraLoader(node);
-        if (node.comfyClass === dialLoaderId || node.type === dialLoaderId) attachDialLoader(node);
-        if (node.comfyClass === engineId || node.type === engineId) attachEngineManager(node);
-        if (node.comfyClass === inspectorId || node.type === inspectorId) attachModelInspector(node);
+        const kind = node.comfyClass || node.type;
+        if (kind === nodeId) attach(node);
+        if (kind === previewId) attachPreview(node);
+        if (kind === statusId) attachStatusDisplay(node);
+        if (kind === advancedOptsId) {
+            const memPanel = {};
+            memoryPanels.set(node, memPanel);
+            bindMemoryWidgets(node, memPanel);
+        }
+        if (kind === windowId) attachWindow(node);
+        if (kind === loraLoaderId) attachLoraLoader(node);
+        if (kind === dialLoaderId) attachDialLoader(node);
+        if (kind === engineId) attachEngineManager(node);
+        if (kind === inspectorId) attachModelInspector(node);
     },
     async beforeRegisterNodeDef(type, info) {
+        if (info.name === statusId) {
+            const previous = type.prototype.onExecuted;
+            type.prototype.onExecuted = function (message) {
+                const result = previous?.apply(this, arguments);
+                const panel = statusPanels.get(this);
+                const summary = message?.tela_status?.[0];
+                if (panel && summary) renderStatusSummary(panel, summary);
+                return result;
+            };
+            return;
+        }
         if (info.name === previewId) {
             const previous = type.prototype.onExecuted;
             type.prototype.onExecuted = function (message) {
@@ -2194,15 +3271,7 @@ app.registerExtension({
             const result = previous?.apply(this, arguments);
             const summary = message?.tela?.[0];
             if (summary?.window_references) showWindowReferences(summary.window_references);
-            const panel = panels.get(this);
-            if (panel && summary) {
-                showMode(panel, summary.mode, summary.capability);
-                if (summary.plan) showPlan(panel, summary.plan, summary.engine);
-                panel.warnings.replaceChildren();
-                for (const warning of summary.warnings ?? []) {
-                    make("p", panel.warnings, warning).className = "tela-tool-msg";
-                }
-            }
+            if (summary?.step_count != null) panels.get(this)?.setSteps?.(summary.step_count, "runtime");
             return result;
         };
     },

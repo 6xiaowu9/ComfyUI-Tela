@@ -7,9 +7,13 @@
 ## Installation and wiring
 
 1. Place this directory in `ComfyUI/custom_nodes`, restart ComfyUI, and add `Tela H3 Sampler`.
-2. Add **Tela Engine Manager** and click **Check Engine** to see the engine status, **Auto Install** to install official Tela 0.5.20, or **Update to 0.5.20** to upgrade an older managed runtime. ComfyUI also installs the engine automatically on the first run if it is missing (auto-selecting `cu134` on CUDA 13.0+ drivers or `cu128` otherwise; override with `TELA_CUDA=cu134|cu128`). To use an existing installation, set `TELA_EXECUTABLE` to its CLI executable. Set `TELA_AUTO_DOWNLOAD=0` to disable automatic downloads. Tela's native FL2VA keyframe decoder and ControlNet media loader require `ffmpeg` and `ffprobe` on ComfyUI's `PATH`.
+2. Add **Tela Engine Manager**. It inspects the host driver CUDA version via `nvidia-smi` (auto-selecting `cu134` on CUDA 13.0+ drivers or `cu128` otherwise; override from the node's CUDA dropdown or lock with `TELA_CUDA=cu134|cu128`). Click **Refresh Versions** to check the latest stable release, choose a compatible version, and click **Install & Switch** to download with progress, speed, **Pause / Resume** (HTTP Range continuation), and **Cancel / Discard Partial**. To load a locally downloaded official archive (`.zip`, `.tar.gz`, `.tgz`), click **Import Local .zip / .tar.gz** (or drag and drop it onto the box; set `TELA_ALLOW_ENGINE_UPLOAD=0` on the server to disable uploads). On `localhost` / `127.0.0.1`, you can also click **Browse…** or paste an absolute path to an archive, installation folder, or `bin/tela.exe` (`bin/tela` on Linux) and click **Load**.
 3. Put the H3 checkpoint, text encoder, video VAE, and audio VAE in the corresponding ComfyUI model directories, then select them in the node. Choose a Tela-compatible video VAE with encoder weights for reference conditioning. The official INT8 ConvRot video VAE includes these weights.
-4. Set **Width** and **Height** on the sampler. Set the prompt and **Length** on **Tela Window**, connect it to **Windows**, and connect your media inputs. Connect `Images` and `Audio` to `Create Video` at 24 fps, then connect it to `Save Video`.
+4. Set **Width** and **Height** on the sampler. Set the prompt and **Length** on **Tela Window**, connect it to **Windows**, and connect your media inputs. Connect `Images` and `Audio` to `Create Video` at 24 fps, then connect it to `Save Video`. Connect the sampler's **Render Info** output to **Tela Render Info** (`ComfyTelaStatus`) to view live phase progress, VRAM/RAM/disk estimates, window tables, warnings, and emit/copy the full summary as a `JSON` string output.
+
+**Advanced overrides (`Tela Advanced Options`)**. `Tela H3 Sampler` keeps model, size, window, attention, scheduler, `ref_image_size`, `execution_mode`, `group_size`, `continuation` (default `overlap_video`), `return_latent`, `archive_latents`, seed/steps, soundtrack, `Legacy Sampler`, custom `sigmas`, and media/effect inputs. Connect optional **Tela Advanced Options** (`ComfyTelaAdvancedOptions`) to `Advanced Options` only when overriding defaults: `native_sampler` (`euler`), `window_count` (`match_inputs`), `reference_selection` (`mentioned`), `audio_mode` (`generate`), `output_mode` (`auto`), VRAM/RAM budgets & reserves (reserves default to `0`), `cfg`, socket-only `negative_prompt`, `video_shift`, `audio_shift`, `swiglu_quant` (default `false`), `spark_reblock_reuse`, `plato_key`, `keyframe_until`, `prompt_only_refs`, `use_guide_audio`, `audio_lock_window`, `resume_groups`, and `retry_group_oom`.
+
+**Long videos**. Because **Output Mode** defaults to `auto`, disconnect Images and wire **Video → Save Video** directly to stream H.264 MP4 output (requires FFmpeg with libx264, ffprobe, and AAC for sound). Keep **Execution Mode → native** for a continuous render, or switch to **grouped** right on `Tela H3 Sampler` (configure `resume_groups` / `retry_group_oom` in **Tela Advanced Options** if needed). See [experimental grouped rendering](docs/PARAMETERS.md#long-video) and the [three-window API example](docs/long-video.api.json).
 
 | Inputs | Displayed mode |
 | --- | --- |
@@ -20,6 +24,8 @@
 
 The mode label describes the conditions sent to Tela. A checkpoint can declare `T2VA`, `FL2VA`, `Ref2VA`, or `Hybrid` in the `comfyui_tela.model_capability` or `reference_mode` safetensors metadata field. The node checks declared capabilities for compatibility. When the capability is undeclared, the node runs with the resolved inputs and displays that status. Regular references are ordered by input number. In Hybrid mode, keyframe anchors follow the regular reference images. Use `source_audio` for a fixed output soundtrack. The node trims it or pads it with silence to match the video length. With a single reference video and a separate reference audio clip, Tela uses the external clip as that video's reference soundtrack.
 
+**Upscaling**. Connect H3 Sampler **Video** or **Load Video** to [Tela RelayVSR](docs/PARAMETERS.md#tela-relayvsr), then **Save Video**. Use a matching model and Flash VAE for ×2 or ×4. Single images are also supported.
+
 ## Parameters
 
 Set **Seed** or connect an external seed node. Choose a supported algorithm from the built-in **Sampler** menu. Enter prompts in **Tela Window** and connect its output to the required **Windows** input. For multiple windows, chain the nodes or use multiple **Windows** ports. Connect **Live Preview** to **Tela Live Preview** to watch the current sampling step and review captured steps. [Full parameter reference](https://github.com/6xiaowu9/ComfyUI-Tela/blob/main/docs/PARAMETERS.md)
@@ -28,5 +34,5 @@ Set **Seed** or connect an external seed node. Choose a supported algorithm from
 
 ```sh
 python -m unittest discover -s tests -v
-node --check web/tela.js
+node --input-type=module --check < web/tela.js
 ```

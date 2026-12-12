@@ -1,6 +1,7 @@
 from comfy_api.latest import ComfyExtension
 
 from .node import (
+    TelaAdvancedOptions,
     TelaControlNet,
     TelaDialLoader,
     TelaEngineManager,
@@ -8,6 +9,8 @@ from .node import (
     TelaLoraLoader,
     TelaModelInspector,
     TelaPreview,
+    TelaRelayVSR,
+    TelaStatusDisplay,
     TelaWindow,
     register_routes,
 )
@@ -22,8 +25,10 @@ class TelaExtension(ComfyExtension):
 
     async def get_node_list(self):
         return [
-            TelaH3Sampler, TelaWindow, TelaLoraLoader, TelaDialLoader,
-            TelaControlNet, TelaPreview, TelaEngineManager, TelaModelInspector,
+            TelaH3Sampler, TelaWindow, TelaAdvancedOptions,
+            TelaLoraLoader, TelaDialLoader, TelaControlNet,
+            TelaPreview, TelaStatusDisplay,
+            TelaEngineManager, TelaModelInspector, TelaRelayVSR,
         ]
 
 

@@ -6,41 +6,101 @@
 
 | 输入 | 用法 |
 | --- | --- |
-| Model | ComfyUI 扩散模型目录下的 H3 模型。API 字段仍为 `checkpoint`。 |
-| LoRAs | 可选。连接 **Tela LoRA Loader**，按列表顺序批量挂载多个 LoRA 及其强度。 |
-| Text Encoder、Video VAE、Audio VAE | 选择配套的 H3 文本编码器、视频 VAE 与音频 VAE。 |
-| Width、Height | 直接设置输出视频分辨率（须为 32 的倍数，默认 960×544）。总帧数由接入的 Tela Window 数量、Length 与 Overlap 自动算出。 |
-| Windows (`window_0`...) | 必接，支持动态扩展多端口。连接一个或多个 Tela Window（也可通过 Previous Windows 串联），至少一个窗口需要填写提示词。 |
-| Window Count | 默认 `auto`；设为 `match_inputs` 时严格按接入的 Tela Window 条目数切窗。 |
-| First Frame、Last Frame | 可选，约束视频开头和结尾的画面。混合参考模式在 Tela 0.5.12+ 且有 FFmpeg 工具时走原生首尾帧，兼容环境下用帧锚点传入。 |
-| Keyframe Pins、Keyframe Until | 高级选项。Pins 按已连接的全局参考图顺序填写零基帧号或 `none`，例如 `none,24`。打锚的图即使未在提示词中引用也会提交。Until 默认 `0`，全程保留关键帧，正值在 sigma 低于阈值时释放关键帧，仅用于单窗。 |
-| Reference Images、Reference Videos、Reference Audio | 可选，按端口顺序传入多模态参考。视频端口支持 VIDEO 或按 24 fps 解释的图像序列。 |
-| Reference Selection | 默认 `mentioned`，只提交提示词引用的素材和必要关联素材。可切换到 `connected` 使用已接入的所有参考。 |
-| Ref Image Size | 参考图像尺寸策略（默认 `auto`）：`auto` 使用 Tela 原生默认尺度；`match` 按输出视频像素规模缩放；`max` 保留各参考图原始最大分辨率。 |
-| Output Soundtrack | 可选固定输出音轨，按视频时长裁切或补静音。它不参与参考模式判定。 |
-| Audio Mode | 默认 `generate`。选择 `none` 跳过引擎音频及音频参考，没有 Output Soundtrack 时返回无音轨画面。选择 `forced` 时，用一条参考音频或一个启用了音轨的参考视频作为固定音频条件。 |
-| Seed | 默认 `1`，自带生成后控制（`fixed` / `increment` / `decrement` / `randomize`）；接入外部 INT 后两者自动置灰禁用。 |
-| Sampler | 在内置下拉框中选择十种 Tela 采样器之一，默认 `euler`。旧工作流的 Legacy Sampler 连线优先。 |
-| Steps、Custom Sigmas | 默认 25 步。接入 SIGMAS 后步数自动按自定义 sigma 读取并置灰，序列须严格递减至零。 |
-| Scheduler | 默认 `tela`，也可选择 ComfyUI 的 `simple`、`normal`、`sgm_uniform`、`karras` 或 `exponential`。接入 Custom Sigmas 时使用外部序列。 |
-| Video Shift、Audio Shift、Attention | 双时钟 Shift 默认分别为 12 和 3。Attention 选择 `auto`、`dense` 或 `spark`。 |
-| CFG、Negative Prompt | 高级选项，默认 CFG 为 1，负面提示词为空。CFG 大于 1 时启用负面提示词，且需要单窗。 |
-| VRAM Budget (GB) | 默认 `0`，使用扣除内置 512 MiB 预留后的可用显存。正值为本次采样的显存上限。API 字段为 `vram_limit_gb`。 |
-| RAM Budget (GB) | 默认 `0`，沿用 Tela 的预算，包括 `TELA_RAM_BUDGET`。正值传给引擎的 `ram-budget`，需 Tela 0.5.9+。用机器本地环境变量 `TELA_SPILL_DIR` 指定权重溢写目录。 |
-| Use Reference Video Audio | 是否使用参考视频自带音轨，默认关闭（`false`）。 |
-| SwiGLU Quant | 高级选项（需 Tela 0.5.19+）。默认开启（`true`），启用量化 DiT MLP 的融合 SwiGLU 激活量化；关闭（`false`）可在 INT8 模型上获得更细腻的皮肤与胶片颗粒纹理。 |
-| Audio Lock Window | 高级选项（需 Tela 0.5.19+）。仅在 `Audio Mode = forced` 时生效，填写 `START-END` 时间区间（需带 `s` 或 `ms` 单位，如 `0.4s-2.8s` 或 `400ms-2800ms`），只锁定 `[start, end)` 片段并在区间外重新生成环境音与音效。 |
-| Plato Key | 高级选项（需 Tela 0.5.19+）。可选 Plato Key 投影 `.safetensors` 文件（自动扫描 `models/plato_keys` 与 `models/text_encoders`），用于搭配更轻量的 Qwen3-VL 2B/4B/8B 文本编码器。 |
-| Dials | 可选（需 Tela 0.5.20+）。连接 **Tela Dial Loader**，叠加免训练引导向量（`--dial`）。 |
-| ControlNet | 可选（需 Tela 0.5.20+，仅单窗）。连接 **Tela ControlNet**，接入深度/姿态/Canny 结构控制（`--controlnet` / `--control`）。 |
-| Spark Reblock Reuse | 高级选项（需 Tela 0.5.20+）。默认开启（`true`），在 Spark 稀疏注意力下复用上一步的块排序；少步蒸馏模型可关闭（`false`）以每步重算。 |
-| Prompt-Only Refs | 高级选项（需 Tela 0.5.20+）。逗号分隔的图像/视频参考名称、标签或槽位（如 `全局图像 1`、`<Video 1>`、`s0,g0`），仅送入提示词编码器并跳过 Video VAE 与 DiT 参考 token 行。不可用于音频参考及首尾帧/锚定图。 |
+| Model (`checkpoint`) | ComfyUI `diffusion_models` 目录下的 H3 扩散模型（支持接 `STRING`）。 |
+| Text Encoder、Video VAE、Audio VAE | 选择配套的 H3 `.safetensors` 文件（`text_encoder`、`video_vae`、`audio_vae`，均支持接 `STRING`）。 |
+| Width、Height | 输出视频分辨率（须为 32 的倍数，默认 960×544）。总帧数由接入的 Tela Window 数量、Length 与 Overlap 自动算出。 |
+| Windows (`window_0`...) | 必接，支持动态扩展多端口（1–32）。连接一个或多个 **Tela Window**（也可通过 Previous Windows 串联），至少一个窗口需要填写提示词。 |
+| Attention (`attention`) | 默认 `auto`，可选 `auto`、`dense` 或 `spark`。 |
+| Scheduler (`scheduler`) | 默认 `tela`，也可选择 ComfyUI 的 `simple`、`normal`、`sgm_uniform`、`karras` 或 `exponential`。接入 **Custom Sigmas** 时后者优先。 |
+| Ref Image Size (`ref_image_size`) | 参考图像尺寸策略，默认 `auto`（Tela 原生默认尺度）；`match` 按输出视频像素规模缩放；`max` 将短边限制在 2048 像素以内且小图不放大。适用于全局和窗口参考图，不影响首尾帧和参考视频。 |
+| Execution Mode (`execution_mode`) | 默认 `native` 原生连续渲染，或实验性 `grouped` 分组串行渲染，详见[长视频](#长视频)。 |
+| Windows Per Group (`group_size`) | `grouped` 模式下每组窗口上限（`0–212`，默认 `6`），`0` 取预算内最大组。 |
+| Group Continuation (`continuation`) | `grouped` 模式的组间接续策略（`overlap_video`、`anchor` 或 `independent`，默认 `overlap_video`）。 |
+| Return Latent (Video) (`return_latent`) | 默认 `false`。在原生 `video` 模式下同时输出 `video_latent`（支持重做预览）。 |
+| Archive Latents (Video) (`archive_latents`) | 默认 `false`。将超分前 `base.mp4`、完整 H3 latent 与 `manifest.json` 归档到 `output/tela_latents/`。 |
+| Seed (`seed`) | 默认 `1`，自带生成后控制（`fixed` / `increment` / `decrement` / `randomize`）；接入外部 `INT` 后两者自动置灰禁用。 |
+| Steps (`steps`) | 默认 `25`（范围 `1–100`）。接入 **Custom Sigmas** 后自动置灰禁用并显示计算出的步数（调度器节点、带/不带括号的手动 sigmas 文本及常见拆分/扩展/透传链可即时推算；不透明自定义 `SIGMAS` 生成节点会在运行时/完成后自动回填）。 |
+| First Frame、Last Frame | 可选首尾帧约束（`first_frame`、`last_frame`）。混合参考模式在 Tela 0.5.12+ 且有 FFmpeg 工具时走原生首尾帧，兼容环境下用帧锚点传入。 |
+| Reference Images、Reference Videos、Reference Audio | 可选全局多模态参考（`ref_image_*` 最多 9、`ref_video_*` 最多 3、`ref_audio_*` 最多 3）。视频端口支持 `VIDEO` 或按 24 fps 解释的图像序列。 |
+| Output Soundtrack (`source_audio`) | 可选固定输出 `AUDIO` 音轨，按视频时长裁切或补静音，不参与参考模式判定。 |
+| Legacy Sampler (`sampler`) | 可选 `SAMPLER` 或 `STRING` 连线，接入时优先覆盖 **Sampler**（`native_sampler`，默认 `euler`）。 |
+| Custom Sigmas (`sigmas`) | 可选外部 `SIGMAS` 序列，覆盖 **Steps** 与 **Scheduler**，序列须在 `[0, 1]` 内严格递减并以 `0` 结尾。 |
+| LoRAs (`loras`) | 可选。连接 **Tela LoRA Loader**，按列表顺序批量挂载多个 LoRA 及其强度。 |
+| Dials (`dials`) | 可选（需 Tela 0.5.20+）。连接 **Tela Dial Loader**，叠加免训练引导向量（`--dial`）。 |
+| ControlNet (`controlnet`) | 可选（需 Tela 0.5.20+，仅单窗）。连接 **Tela ControlNet**，接入深度/姿态/Canny 结构控制（`--controlnet` / `--control`）。 |
+| Advanced Options (`advanced_options`) | 可选。连接 **Tela Advanced Options**，覆盖 `Sampler`、`Window Count`、`Reference Selection`、`Audio Mode`、`Output Mode`、显存/内存预算与预留、CFG、仅连线口 Negative Prompt、Shift、量化开关、Spark Reblock Reuse、Plato Key、关键帧释放、Prompt-Only Refs、参考视频音频项及分组断点续跑/OOM 重试。 |
 
-参考模式按实际输入判断并显示在采样器上。输出依次是 Video Latent、Audio、Images 和 Live Preview。**Inspect Model** 检查 `.comfy_quant`，**Repair copy** 生成 `.tela-fixed.safetensors` 副本，**Repair in place** 会在覆盖前要求确认。
+输出槽位依次为：**Video Latent**（`0`）、**Audio**（`1`）、**Images**（`2`）、**Live Preview**（`3`）、**Video**（`4`）和 **Render Info**（`5`）。将 **Render Info**（`5`）接到 **Tela Render Info** 可查看推断的参考模式、实时阶段进度、资源估算、窗口切分表与警告信息；模型 `.comfy_quant` 检查与修复位于独立节点 **Tela Model Inspector**。
+
+## Tela Advanced Options
+
+位于 `Tela/H3` 分类下的可选高级覆盖节点（`ComfyTelaAdvancedOptions`），连到 `Tela H3 Sampler` 的 **Advanced Options** 输入口即可覆盖下表中的默认值；不连接时使用默认配置（主节点若接入 **Legacy Sampler**，仍优先于此处的 **Sampler**）。全部 22 个输入均为可选，旧版 Python 调用或 API 载荷中直接平铺在 `ComfyTelaH3Sampler` 上的同名字段仍保持兼容。
+
+| 输入 | 默认值 | 用法 |
+| --- | --- | --- |
+| Sampler · `native_sampler` | `euler` | 内置无连线口下拉框，选择支持的 Tela 采样器。主节点接入 **Legacy Sampler** 时后者优先。 |
+| Window Count · `window_count` | `match_inputs` | 默认严格按接入的 **Tela Window** 条目数切窗；改为 `auto` 后才允许单窗内用 `||` 自动切分多窗。 |
+| Reference Selection · `reference_selection` | `mentioned` | 默认只提交提示词引用的素材和必要关联素材；切换到 `connected` 会使用已接入的所有参考。 |
+| Audio Mode · `audio_mode` | `generate` | `generate` 生成原生音频；`none` 跳过引擎音频及音频参考（未接 Output Soundtrack 时返回无音轨画面）；`forced` 使用一条参考音频或一个启用了音轨的参考视频作为固定音频条件。 |
+| Output Mode · `output_mode` | `auto` | 默认根据是否连接 **Video** 端口自动切换 `video` 或 `images`。因 `auto` 需在执行期检查下游连线，会关闭上游缓存；需要缓存时请显式设为 `images`。 |
+| VRAM Budget (GB) · `vram_limit_gb` | `0.0` | `0` 表示使用扣除预留后的可用显存；正值为本次渲染的显存上限（界面会自动按探测到的 GPU 总显存限制最大值）。 |
+| RAM Budget (GB) · `ram_budget_gb` | `0.0` | `0` 沿用 Tela 默认预算（含 `TELA_RAM_BUDGET`）；正值同时限制插件的 RAM 预估并传给引擎的 `ram-budget`（需 Tela 0.5.9+）。可通过本地环境变量 `TELA_SPILL_DIR` 指定权重溢写目录。 |
+| VRAM Reserve (GB) · `video_vram_reserve_gb` | `0.0` | 所有模式下从可用显存中扣除的安全预留。 |
+| RAM Reserve (GB) · `video_ram_reserve_gb` | `0.0` | 所有模式下从可用主机内存中扣除的安全预留。 |
+| CFG · `cfg` | `1.0` | 引导强度（`1–100`）；大于 `1` 时启用 Negative Prompt，且仅支持单窗。 |
+| Negative Prompt · `negative_prompt` | — | 仅连线口的可选 `STRING` 输入（不显示文本框），仅在 `cfg > 1` 时生效。 |
+| Video Shift · `video_shift` | `12.0` | 视频流时间偏移（`0.1–40`）。 |
+| Audio Shift · `audio_shift` | `3.0` | 音频时钟偏移（`0.1–40`），接入 Custom Sigmas 时仍生效。 |
+| SwiGLU Quant · `swiglu_quant` | `false` | 关闭需 Tela 0.5.19+。控制量化 DiT MLP 的融合 SwiGLU 激活量化；默认关闭（`false` → `swiglu-quant=off`）以在 INT8 模型上保留更细腻的皮肤与胶片颗粒纹理，旧版引擎或追求极限量化吞吐时可开启（`true`）。 |
+| Spark Reblock Reuse · `spark_reblock_reuse` | `true` | 需 Tela 0.5.20+。在 Spark 稀疏注意力下复用上一步的块排序；少步蒸馏模型可关闭（`false`）以每步重算。 |
+| Plato Key · `plato_key` | `(none)` | 需 Tela 0.5.19+。可选 Plato Key 投影 `.safetensors`（扫描 `models/plato_keys` 与 `models/text_encoders`），用于搭配更轻量的 Qwen3-VL 2B/4B/8B 文本编码器。 |
+| Keyframe Until · `keyframe_until` | `0.0` | `0` 全程保留关键帧；正值（`0–1`）在 sigma 低于阈值时释放关键帧，仅用于单窗。 |
+| Prompt-Only Refs · `prompt_only_refs` | `""` | 需 Tela 0.5.20+。逗号分隔的图像/视频参考名称、标签或槽位（如 `全局图像 1`、`<Video 1>`、`s0,g0`），仅送入提示词编码器并跳过 Video VAE 与 DiT 参考 token 行。不可用于音频参考及首尾帧/锚定图。 |
+| Use Reference Video Audio · `use_guide_audio` | `false` | 是否使用参考视频自带音轨作为音频条件。 |
+| Audio Lock Window · `audio_lock_window` | `""` | 需 Tela 0.5.19+。仅在 `Audio Mode = forced` 时生效，填写 `START-END` 时间区间（如 `0.4s-2.8s` 或 `400ms-2800ms`），只锁定 `[start, end)` 片段并在区间外重新生成环境音与音效。 |
+| Resume Groups · `resume_groups` | `false` | 中断时保留已验证分组到 `__tela/jobs`，便于续跑。 |
+| Retry Group OOM · `retry_group_oom` | `true` | `grouped` 模式下遇到明确的内存分配失败时收紧配置重试一次。 |
+
+### 长视频
+
+断开 **Images** 并连接 **Video → Save Video**（MP4、编码选 auto；API 使用输出索引 `4`）。因 **Tela Advanced Options** 中的 **Output Mode** 默认为 `auto`，系统会自动走 MP4 文件输出（也可显式设为 `video`）。**Execution Mode**、**Windows Per Group**、**Group Continuation**、**Return Latent (Video)** 与 **Archive Latents (Video)** 位于 `Tela H3 Sampler` 主节点；**Output Mode**、**VRAM/RAM Reserve**、**Retry Group OOM** 与 **Resume Groups** 位于 **Tela Advanced Options**。视频在 ComfyUI 临时目录中，需用 Save Video 持久保存。下游若拆成图像序列，仍会产生整段内存开销。
+
+| 设置 | 行为 |
+|---|---|
+| Output Mode · `output_mode` | 默认 `auto`，检测到 Video 接线时自动选文件路径。`video` 在原生渲染完成后每次向 FFmpeg 发送最多 8 帧，生成 24 fps H.264 MP4（需要 PATH 中的 ffmpeg、libx264 和 ffprobe，有音频时还需 AAC）。`images` 返回图像批次并允许上游缓存。不能同时请求 Images 与 Video。 |
+| Return Latent (Video) · `return_latent` | 默认关闭（位于 `Tela H3 Sampler`）。原生视频模式可开启以输出 Latent 和重做预览。关闭时预览只用已捕获的缩略图。Audio 接线会额外返回全长音频。文件与自动模式会重新执行以检查下游需求。 |
+| Archive Latents (Video) · `archive_latents` | 默认关闭（位于 `Tela H3 Sampler`）。启用后在输出目录保存超分前视频及每次渲染的完整 H3 latent。原生和分组均可用，与 Return Latent、Resume Groups 分开设置。 |
+| VRAM Reserve / RAM Reserve · `video_vram_reserve_gb` / `video_ram_reserve_gb` | 均默认 `0.0` GiB，所有模式生效（位于 **Tela Advanced Options**）。可用量扣除预留后，再取用户正预算与剩余可用量的较小值。连接 **Tela Render Info** 查看分阶段估算、窗口表及渲染期间约每 0.5 秒采样的整机最低可用量。采样可能遗漏瞬时峰值。 |
+| Execution Mode · `execution_mode` | 默认 `native`（位于 `Tela H3 Sampler`），仍在引擎内保留整段 RGB，单次上限 3609 帧。`grouped` 按组串行启动独立 Worker。每组内部沿用原生窗口融合，组间可能出现画面和声音跳变。 |
+| Windows Per Group · `group_size` | 默认上限 `6`（位于 `Tela H3 Sampler`），填 0 取预算内最大组。若单窗显存不足，降低分辨率或窗口长度。缩小组主要降低 RAM。 |
+| Group Continuation · `continuation` | 默认 `overlap_video`（位于 `Tela H3 Sampler`，`native` 模式下忽略）。`overlap_video` 将上一组重叠区的原始 RGB 作为下一组第一窗的视频参考，在 `grouped` 模式下需要显式连接多个 **Tela Window**、支持视频参考的模型及额外磁盘空间。`anchor` 从上一组截取下一组起点对应的 RGB 帧作为首帧，需要兼容首帧的模型。`independent` 每组独立生成。每组种子为输入种子加该组首窗的零基编号。接续不恢复原生采样状态。 |
+| Retry Group OOM · `retry_group_oom` | 默认开启，仅分组模式有效。识别到明确的 GPU 或主机内存分配失败后重新检查资源，允许关闭预览并收紧已有预算，只重试失败组一次。没有可调整的余量、资源不足或错误不明时停止。不会改动窗口、种子和分辨率。 |
+| Resume Groups · `resume_groups` | 默认关闭。开启后，中断时保留已验证的片段、原始音频和接续素材到 ComfyUI 用户目录的 `__tela/jobs`。使用固定种子、相同模型、参数和分组布局重新排队。损坏片段从该组重算，合并成功后删除中间媒体。放弃任务时可在插件目录运行 `python video_io.py --clear-incomplete /完整路径/__tela/jobs/任务哈希` 清理指定未完成任务，运行中的任务受锁保护。 |
+
+**分组示例**　串联 24 个 Tela Window，每窗 Length 90、Overlap 22，首窗写提示词，后续空白窗沿用前文。设 `video`、`grouped`、每组 6 窗。预算充足时分 4 组，裁掉 3 处重复帧后输出 1654 帧。组间音频按全局样本边界裁切。希望音轨贯穿全片可连接 Output Soundtrack。
+
+[三窗 API 示例](long-video.api.json)使用 960×544、首帧接续、每组 2 窗，输出 226 帧。使用前将四个模型名替换为本机文件名。若想先尝试整段，在明确接受分组接续差异的前提下选择 `grouped` 和 `group_size=0`。
+
+**分组限制**
+
+- 可串联多个 Tela Window，也可在一个窗口用 `||` 分隔多段提示词并选择 Window Count = auto。使用本窗参考、match_inputs 或重叠视频接续时请显式连接多个窗口。每个锁定窗口最多一段提示词。CFG 为 1，Keyframe Until 为 0。ControlNet 及全长 Latent 请用原生模式。分组仍按每组完整 RGB 估算内存。
+- 支持全局与本窗图像、视频、关键帧和 Prompt-Only Refs。首尾帧仅作用于相应边界组。覆盖完整时长的全局视频跟随全局时间轴，短参考和本窗视频从自身起点使用。文件型 VideoFromFile 按小段解码，已展开的上游 IMAGE 仍会占用内存。
+- 生成音频按重叠区裁切。强制音频只支持单独一条全局音频参考，按组截取，不足补静音。Audio Lock 与组区间无交集时改为生成音频，该组提示词不能引用被移除的轨道。独立的本窗音频缺少原生掩码，需将该组限制为一窗。若组内恰有一条独立音轨和一个视频而会被引擎自动绑定，预检会拒绝该组合。
+- 节点的 `group_stats` 包含各组首帧、裁切帧数、种子、Worker 时间、引擎打开耗时、分阶段最低可用内存及重试原因。采样值只覆盖实际运行的进程时间，不能用作分配峰值保证。
+
+### 为返修保存 latent
+
+在 `Tela H3 Sampler` 上启用 **Archive Latents (Video)**，并连接 **Video** 输出口（**Tela Advanced Options** 中的 **Output Mode** 默认为 `auto`，也可显式设为 `video`）。分组模式保持 **Return Latent (Video)** 关闭。每次完成后，**Tela Render Info** 会显示 `output/tela_latents/<任务 ID>/manifest.json`，**Tela Render Info** 的 `JSON` 输出及 API 结果 `tela[0].latent_archive` 中的路径均相对输出目录。归档在超分前完成，后续 RelayVSR 失败也会保留。
+
+- `base.mp4` 是 H3 输出的 H.264 视频，包含所选音轨。局部穿帮可从这里截取带前后余量的片段，另用 Tela 的视频画布和蒙版修复。
+- `latent-N.safetensors` 按 [Tela 原生格式](https://github.com/sfumato-ai/tela/blob/v0.5.20/native/apps/tela/render.cpp#L93-L116)保存最终 FP32 `video`，形状为 `[24,T,H/16,W/16]`。引擎返回音频 latent 时一并保留 `audio`。外接的 Output Soundtrack 只替换视频音轨。原生模式一个文件，分组模式每组一个，保留重叠区，不能直接拼接成单个原生 latent。
+- `manifest.json` 记录帧率、尺寸、模型名、分组种子、窗口位置、有效帧区间及 SHA-256。帧号从 0 开始。用 `output_start <= 帧号 < output_end_exclusive` 定位组，用 `帧号 - start_frame` 定位组内帧。重绘整组再拼回时跳过开头 `skip` 帧。以每组 4 窗、90 帧、重叠 22 帧为例，第二组从第 272 帧开始，实际贡献第 294 至 565 帧。第 360 帧对应第二组的第 88 帧。
+
+请另存工作流、提示词和参考素材。归档保留最终 latent，不含中间采样器状态。Tela 0.5.20 支持将该文件用作同尺寸、同帧数的 `--canvas`，但[不能和蒙版或 FaceFix 同用](https://github.com/sfumato-ai/tela/blob/v0.5.20/native/src/models/h3/pipeline/inpaint.cpp#L98-L108)。ComfyUI 的 Load Latent 采用另一种格式。当前节点负责归档，未接入局部修复和自动替换。
 
 ### Sampler 与 Scheduler
 
-**Sampler** 决定每一步怎样更新 latent，**Scheduler** 决定每一步使用的噪声值。下拉框只列出 Tela 支持的选项。
+**Sampler**（位于 **Tela Advanced Options**，默认 `euler`；主节点接入 **Legacy Sampler** 时后者优先）决定每一步怎样更新 latent，**Scheduler**（位于 `Tela H3 Sampler`）决定每一步使用的噪声值。下拉框只列出 Tela 支持的选项。
 
 | Sampler | 行为 |
 | --- | --- |
@@ -60,7 +120,7 @@
 | `karras` | 在 sigma 范围内使用 Karras 曲线分配步数。 |
 | `exponential` | 在对数 sigma 范围内均匀取样。 |
 
-节点传入 `shift=视频值/音频值`，默认 `12/3`。**Scheduler = tela** 时由引擎生成视频 sigma 序列。接入 **Custom Sigmas** 时，视频按外部序列采样，Audio Shift 仍影响音频 sigma 映射。序列必须在 `[0, 1]` 内严格递减并以 `0` 结尾。实际采样步数等于序列长度减一。 [Tela CLI](https://github.com/sfumato-ai/tela/blob/v0.5.20/docs/cli.md#core-flags)
+节点传入 `shift=视频值/音频值`，默认 `12/3`（在 **Tela Advanced Options** 中调整）。**Scheduler = tela** 时由引擎生成视频 sigma 序列。接入 **Custom Sigmas** 时，视频按外部序列采样，Audio Shift 仍影响音频 sigma 映射。序列必须在 `[0, 1]` 内严格递减并以 `0` 结尾。实际采样步数等于序列长度减一。[Tela CLI](https://github.com/sfumato-ai/tela/blob/v0.5.20/docs/cli.md#core-flags)
 
 ### Attention 与参考选择
 
@@ -75,7 +135,7 @@
 | `connected` | 提交所有接入的参考，并遵循各自的窗口范围。提示词可以只描述想要的效果。 |
 | `mentioned`（默认） | 只提交提示词用到的参考及其必要的关联素材。用名称或编号明确指定素材。 |
 
-**Use Reference Video Audio** 默认关闭，只读取参考视频画面。开启后，参考视频自带音轨可作为音频条件。独立接入的参考音频可通过参考音频端口使用。
+**Use Reference Video Audio**（位于 **Tela Advanced Options**）默认关闭，只读取参考视频画面。开启后，参考视频自带音轨可作为音频条件。独立接入的参考音频可通过参考音频端口使用。
 
 ## Tela Window
 
@@ -87,8 +147,9 @@
 | Prompt | 下一窗的提示词。留空时仅提供设置。 |
 | Length | 窗口长度帧数（默认 `90`，满足 H3 `17n+5` 帧网格）。总视频长度由接入窗口数、Length 与 Overlap 自动决定。 |
 | Window Overlap (frames) | 窗口重叠帧数（默认 `22`）。实际重叠受 H3 帧网格和尾窗对齐影响。 |
-| Window Reference Images、Window Reference Videos | 可选，只在本窗生效。全局参考同时可用。 |
+| Window Reference Images、Window Reference Videos、Window Reference Audio | 可选，只在本窗生效（`ref_image_*` 最多 9、`ref_video_*` 最多 3、`ref_audio_*` 最多 3）。全局参考同时可用。 |
 | Overlap Blend | `inherit` 沿用已有设置或使用 `auto`，也可设为 `pin`、`average` 或 `warmup`。 |
+| Enable Keyframe Pins、Keyframe Pins | 高级选项。启用本窗 **Window Reference Images** 的逐图帧锚定，按顺序填写本窗内零基帧号或 `none`（例如 `none,24`）。打锚的图即使未在提示词中引用也会提交。 |
 
 一次渲染共用同一套 Length、Overlap 和 Blend 设置。严格切窗时，首窗需要提示词，后续空白提示词沿用上一窗。
 
@@ -108,7 +169,7 @@
 
 ### Window Count
 
-在采样器上设置。默认 `auto` 根据接入的窗口及 Length 规划。单个 Tela Window 写入多段 `||` 提示词时，会按提示词数量与资源尝试切窗。`match_inputs` 每个接入条目对应一窗。本窗参考也会锁定窗数。
+在 **Tela Advanced Options** 中设置。默认 `match_inputs`，每个接入的 **Tela Window** 条目严格对应一窗。改为 `auto` 后会根据接入的窗口及 Length 规划；单个 Tela Window 写入多段 `||` 提示词时，会按提示词数量与资源尝试切窗。本窗参考也会锁定窗数。
 
 ### 逐窗参考与第三方提示词
 
@@ -134,6 +195,43 @@
 
 用于配置 MiniMax-H3 Fun ControlNet（v1/v2，需 Tela 0.5.20+）并连接到采样器的 **ControlNet** 输入。从 `models/model_patches` 或 `models/controlnet` 选择裁剪版（`*_pruned_*`）ControlNet 模型，接入深度、姿态或 Canny 图像/视频到 **Control Media**，并设置 **Strength**、**Start** 与 **End**（满足 `0 <= start <= end <= 1`）。需要单窗采样、INT8/BF16 DiT 权重以及 `PATH` 中的 `ffmpeg`/`ffprobe`。
 
+## 调参速选与建议
+
+日常渲染通常只需关注 **SwiGLU Quant**（看 DiT 量化精度与 LoRA 模式）和 **Spark Reblock Reuse**（看是否为少步蒸馏模型），其余四项按需启用即可。
+
+| 场景 | SwiGLU Quant | Spark Reblock Reuse | Plato Key | 其他项建议 |
+| --- | --- | --- | --- | --- |
+| 常规多步 + INT8 追画质 | `false` | `true` | `(none)` | 无需外挂；微调风格再接 `Dials` |
+| 少步蒸馏（4–8 步） | INT8 用 `false`；INT4 用 `true` | 先 `true`，有抖动改 `false` | `(none)` | 固定 seed 做 `Spark Reblock Reuse` A/B |
+| INT4 / W4A8 省显存 | `true` | `true` | 优先 32B INT4 且保持 `(none)` | 次要背景/氛围图写入 `Prompt-Only Refs` |
+| 极低显存 / 内存 | INT4 用 `true`；INT8 按需 | `true` | 搭 4B 或 2B 并选对应 key | 精简像素级参考，优先 `Prompt-Only Refs` |
+| 强结构控制与风格微调 | 按权重精度同上 | 按步数同上 | 按显存同上 | 单窗接 `ControlNet`；最后叠 1–3 个 `Dials` |
+
+- **SwiGLU Quant**：`false`（`swiglu-quant=off`）会将量化 DiT 的 SwiGLU 激活先写为 BF16 再经独立 `linear::quantize()` 量化（仅 `dit=bf16` 完全不量化激活）。在 **INT8** 未挂 LoRA 或使用 `merge` 模式时保持 `false` 可改善皮肤与胶片颗粒细节；INT8 搭配默认 `branch` LoRA 时，引擎本身已自动降级为 `OFF(branch_lora)`；在无 LoRA 分支的 **INT4 / W4A8** 上融合与拆分路径按位一致，建议改回 `true` 以避免无收益降速；Blackwell **NVFP4** 恒走 `OFF(mode)`；Tela 0.5.19 以下必须开启 `true`。
+- **Spark Reblock Reuse**：仅在 Spark 稀疏注意力实际激活时生效（`attention` 为 `spark` 或 `auto` 选中 Spark，且达到 `min_rows = 12288`），`dense` 模式下无作用。20–32 步常规采样保持 `true`；4–8 步蒸馏模型（如 AnyFlow 2.0、pi-H3 1.5、Pika H3 Flex、Viggle Remake、LightX2V 8-step、FastH3 Omni）若出现运动闪烁、构图漂移或边缘偶发糊块，固定 seed 改 `false` 做 A/B 对比。
+- **Plato Key**：当 Qwen3-VL 文本编码器隐藏维度不等于 `5120`（2B / 4B / 8B）时必须提供维度匹配的投影文件。若显存/内存可容纳约 15 GB 文本编码器，优先使用量化版 32B 并保持 `(none)`（32B INT4/W4A8 为 14.73 GB，Blackwell 32B NVFP4-AWQ 为 15.69 GB，小于或接近 8B 的 15.04 GB 且无跨模型投影损失）；预算更紧时优先 4B（8.10 GB）或 2B（3.63 GB，最低可压至约 3 GB 显存预算）。Ref2VA 多模态场景建议选择含视觉投影（`weight_vision` 或 `vision_R`）及 `token0_sink` 的双模态 key。
+- **ControlNet**：默认 `strength = 1.0`、`start = 0.0`、`end = 1.0`（Tela 官方 20 步 Euler 深度图示例为 `1.5` / `0.0` / `0.75`）。分支按 `Video Shift` 在 `shift(1 - end) <= sigma_s <= shift(1 - start)` 的步数执行，建议先用 `start = 0.0`、`end = 0.7–0.8` 留出尾段给纯 DiT 精修纹理与光影；Depth / Pose 跟随偏弱可提到 `1.2–1.5`，Canny 边缘过硬可降至 `0.6–0.9` 并提前结束。接入前尽量将画幅与帧数对齐 `Width` / `Height`（引擎按 `fit_cover` 居中裁切，短视频定格末帧，单图贯穿全程）。INT8 v2（10 块）约增加 4.3 GB 权重显存及一个 `rows × 5376` BF16 缓冲，且控制块始终走 dense 注意力；资源吃紧可改用 v1（5 块）或调小 `end`。仅支持单窗 `native` 模式及 INT8 / BF16 视频 DiT。
+- **Dials**：需模型声明 `supports_dials` 且为 Tela 0.5.20+。单条建议用 `free` 模式从 `1.0` 起步同 seed 对比（经验上微调约 `0.3–0.8`、强风格约 `1.0–2.0`、反向抑制约 `-0.5` 到 `-1.5`）；多条叠加建议控制在 1–3 条，仅将最需稳住的主方向标为 `hold`（其余保持 `free`），避免全锁并用单行开关逐条排查串扰。
+- **Prompt-Only Refs**：默认留空，用于节省显存/算力并减轻像素照抄。适合填入色调氛围、布光/构图灵感、风格参考、次要道具或仅提供动作/概念语义的参考视频；不要填入需严格锁脸/服装的角色设定图、要求像素还原的产品/Logo 或需逐帧对齐的主驱动视频（音频参考、首尾帧及锚定关键帧均不可填入）。默认 `mentioned` 模式下仅需填写提示词已引用的条目；若 Ref2VA 仍容易整段复读 `<Video 1>`（常见于 `cfg = 1.0` 搭 6 步蒸馏 LoRA），建议同时改用六段式结构化提示词，避免过短单句。
+
+调试时建议固定 seed，按「权重与精度（`SwiGLU Quant`、`Plato Key`）→ 参考边界与结构（`Prompt-Only Refs`、`ControlNet`）→ 风格与抖动（`Dials`、`Spark Reblock Reuse`）」的顺序逐项调整。
+
+## Tela RelayVSR
+
+用已解码的视频或单张图片做超分。连接 **Video → Tela RelayVSR → Video → Save Video**（**Tela Advanced Options** 中的 **Output Mode** 默认为 `auto`，也可显式设为 `video`）。也可以从 Load Video 开始，见 [×4 API 示例](relayvsr.api.json)，将 `input.mp4` 换成输入目录中的视频。图片用 **Load Image → Tela RelayVSR → Image → Save Image**。只连接与输入类型相同的输出。图片批次请先用 Create Video 指定帧率。
+
+| 设置 | 用法 |
+| --- | --- |
+| Scale | `x2` 需 Tela 0.5.19+，`x4` 需 0.5.20+。每个方向放大相应倍数，960×544 输入分别输出 1920×1088 和 3840×2176。 |
+| RelayVSR Model | 放在 `models/upscale_models` 或 `models/diffusion_models`。`auto` 按倍率匹配，例如 `relayvsr_x4_lightx2v_int8_convrot.safetensors`，依次查找 INT8 ConvRot、BF16、FP16。 |
+| Flash VAE | 放在 `models/vae`。例如 `relayvsr_flash_vae_x4_fp32.safetensors`，自动依次查找 FP32、BF16、FP16。×2 时两个文件名中的 `x4` 都改为 `x2`。非标准文件名需手选，模型由用户提供。 |
+| Detail / Interval / Seed / Quant | 细节残差强度 0–1，默认 1。视频关键帧间隔默认 15 帧。各段使用相同种子。量化支持 `auto`、`int8`、`bf16`。 |
+| Chunk Frames / VRAM Budget | 每次原生调用默认最多 61 帧，按可用 RAM 下调。显存预算为 0 时使用可用显存减 512 MiB，也可指定更低上限。 |
+
+文件型视频通过 PyAV 分段解码，在同一个独立进程内复用模型，交给 FFmpeg 连续编码。相邻段共享一帧，输出只写一次。段间模型上下文会重建，可能存在细节变化。优先使用固定帧率视频，输出按源平均帧率编码为 H.264 MP4，保留第一条音轨。未截取的 AAC 直接复制，截取音频或其他格式转 AAC。文件型输入按截取范围和裁剪区域读取，内存中的视频先由 ComfyUI 保存临时文件。
+
+×4 的输出像素量为输入的 16 倍。分段限制帧缓冲占用，无法保证任意分辨率都能运行。内存紧张时可将 Chunk Frames 降至 31 或 16，单帧仍超预算时降低输入分辨率或改用 ×2。建议先用短片检查接缝和显存峰值。
+
 ## Tela Live Preview
 
 将采样器的 **Live Preview** 接到该节点。**Preview Frames** 控制每个采样步最多显示多少帧，范围为 1–120，默认 16。设为 1 时只显示首帧。TAEH3 从解码后的画面均匀取帧，Latent2RGB 从 latent 序列均匀取帧。可用帧数不足时，显示实际帧数。
@@ -142,12 +240,26 @@
 
 **Preview FPS** 默认 8，**Loop** 默认开启。拖动画面上的进度条可定位到某帧，下方的滑块和耗时图可回看已捕获的采样步，点击 **LIVE** 回到最新一步。修改预览设置后，如果 ComfyUI 复用了采样器缓存，预览节点会对最终 latent 应用新设置。
 
+## Tela Render Info
+
+独立的状态与计划展示节点（`ComfyTelaStatus`，输出节点）。将 `Tela H3 Sampler` 的 **Render Info** 输出（槽位 `5`，`TELA_STATUS`）接到该节点的 **Render Info** 输入口即可。
+
+- **输出**：**JSON**（`json`，`STRING`），输出格式化后的 UTF-8 汇总 JSON 字符串（`ensure_ascii=False, indent=2`），便于下游日志或文本节点直接使用。
+- **顶栏**：显示推断的参考模式与模型声明能力徽章（如有）、实时状态徽章（`Idle`、`Running`、`Downloading`、`Preparing`、`Group i/N`、`Encoding`、`Decoding`、`Writing`、`Sampling`、`Done`、`Cancelled`、`Error`），以及完成后可用的 **Copy JSON** 按钮。
+- **进度条与状态文本**：显示下载进度/速率、计划帧数/窗口数/分组数、当前分组、窗口或联合采样步数与单步耗时、完成摘要（含 `resumed` 计数）以及取消或错误信息。
+- **键值元数据（`Model`、`Engine`、`Output`、`Sampler`、`Elapsed`）**：模型名、引擎版本与 GPU 名称、分辨率/帧数/`images` 或 `video`、采样器/调度器/种子，以及 worker 总耗时（有数据时附带启动 `init` 耗时）。
+- **资源估算与窗口表**：VRAM/RAM 预估与上限/预留、按阶段列出的 RAM/VRAM 估算（如有）、磁盘预估、完成后观测到的最低剩余 RAM/VRAM、启用归档时的 `Latent archive` 路径、默认展开的窗口切分表（`#`、`Frames`、`Overlap`、`Prompt`）及警告列表。其余原始字段（`run`、`steps`、`window_references`、`plan.volumes` 及 worker 附加字段）保留在 **Copy JSON** 与 **JSON** 输出口中。
+
 ## Tela Engine Manager
 
-用 **Check Engine** 查看状态，用 **Auto Install** 安装官方版本，或在已安装旧版本时点击 **Update to 0.5.20** 一键升级。自动安装会在 CUDA 13.0+ 驱动上优先选择 `cu134`，否则回退 `cu128`（可通过 `TELA_CUDA=cu134|cu128` 覆盖）。服务端管理员可通过 `TELA_EXECUTABLE` 配置手动安装。已有的 `.runtime/config.json` 路径仍会读取，失效时继续查找已安装版本及系统 PATH。仅在受信部署中设置 `TELA_ALLOW_ENGINE_UPLOAD=1` 启用上传，上传包必须匹配当前平台官方 `cu128` 或 `cu134` 包的 SHA-256。
+自动通过 `nvidia-smi` 检测宿主机驱动 CUDA 版本，并在 **CUDA** 行展示当前选包与判定来源（驱动 CUDA 13.0+ 默认选 `cu134`，否则选 `cu128`）。可在节点的 CUDA 下拉框（`Auto`、`cu128`、`cu134`）手动切换构建变体，或在服务端设置 `TELA_CUDA=cu134|cu128` 锁定。
+
+点击 **Refresh Versions** 查询官方最新稳定版。选择目标版本后点击 **Install & Switch** 下载并启用（显示进度条、已下载/总大小与实时速率 `MiB/s`），或点击 **Switch** 切换到已安装版本。下载过程中支持 **Pause** / **Resume**（未完成的 `.part` 文件保存在引擎安装目录的 `.downloads` 下，通过 HTTP `Range` / `If-Range` 断点续传）以及 **Cancel** / **Discard Partial**。选择会保存在服务器上并在重启后保留，GitHub 不可用时回退已缓存列表。设置 `TELA_EXECUTABLE` 会锁定引擎，`TELA_AUTO_DOWNLOAD=0` 会禁止下载但保留本地版本切换。已有的 `.runtime/config.json` 路径仍会读取，失效时继续查找已安装版本及 `PATH`。
+
+点击 **Import Local .zip / .tar.gz**（或将压缩包直接拖拽到虚线框内）即可上传官方 `.zip`、`.tar.gz` 或 `.tgz` 包并显示上传进度，服务端会在切换前校验 SHA-256、版本、ABI 与 CUDA（新发布版本请先刷新清单）。上传功能默认开启（含远程访问），仅在设置 `TELA_EXECUTABLE` 锁定引擎或 `TELA_ALLOW_ENGINE_UPLOAD=0` 时禁用。在 ComfyUI 本机通过 `localhost` 或 `127.0.0.1` 访问时，也可点击 **Browse…**（需桌面环境与 Tk）或粘贴绝对路径加载压缩包、完整安装目录或 `bin/tela.exe`（Linux 为 `bin/tela`），再点击 **Load**。只加载可信程序并保留配套动态库和 `assets`。远程访问无法指定服务端路径。
 
 ## Tela Model Inspector
 
 独立模型检查与修复组件。选择扩散模型后点击 **Inspect Model** 检查 `.comfy_quant` 标记与模型能力（`Hybrid`/`Ref2VA`/`FL2VA`/`T2VA`），支持 **Repair Copy**（生成 `.tela-fixed.safetensors` 安全副本）与 **Repair In Place**（二次确认后原地修复）。
 
-API 节点 ID 为 `ComfyTelaH3Sampler`、`ComfyTelaWindow`、`ComfyTelaLoraLoader`、`ComfyTelaDialLoader`、`ComfyTelaControlNet`、`ComfyTelaPreview`、`ComfyTelaEngineManager` 和 `ComfyTelaModelInspector`，可用 ComfyUI 的 **Save (API Format)** 导出接好的工作流。
+API 节点 ID 为 `ComfyTelaH3Sampler`、`ComfyTelaWindow`、`ComfyTelaAdvancedOptions`、`ComfyTelaLoraLoader`、`ComfyTelaDialLoader`、`ComfyTelaControlNet`、`ComfyTelaPreview`、`ComfyTelaStatus`、`ComfyTelaEngineManager`、`ComfyTelaModelInspector` 和 `ComfyTelaRelayVSR`，可用 ComfyUI 的 **Save (API Format)** 导出接好的工作流。

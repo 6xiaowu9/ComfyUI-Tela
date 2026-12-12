@@ -4,6 +4,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from io import BytesIO
+import hashlib
 import json
 import logging
 import os
@@ -18,12 +19,12 @@ import numpy as np
 from PIL import Image
 import torch
 
-from comfy import latent_formats, model_management, sd, utils
+from comfy import latent_formats, model_management, sd, system_memory, utils
 import folder_paths
 import latent_preview
 
-from .runtime import WORKER
-from .sampling import FPS, frame_length, step_location
+from .runtime import WORKER, doctor
+from .sampling import FPS, frame_length, reference_megapixels, step_location
 
 
 LOGGER = logging.getLogger(__name__)
@@ -32,7 +33,7 @@ LOGGER = logging.getLogger(__name__)
 def cuda_device():
     device = model_management.get_torch_device()
     if getattr(device, "type", None) != "cuda" or not torch.cuda.is_available() or torch.version.hip:
-        raise RuntimeError("Tela H3 sampling needs ComfyUI on an NVIDIA CUDA device.")
+        raise RuntimeError("Tela needs ComfyUI on an NVIDIA CUDA device.")
     return device.index if device.index is not None else torch.cuda.current_device()
 
 
@@ -125,6 +126,72 @@ def dial_path(name):
     )
 
 
+def relay_choices(vae=False):
+    return _scan_safetensors(("vae",) if vae else ("upscale_models", "diffusion_models"))
+
+
+def relay_path(name, scale, *, vae=False):
+    sources = ("vae",) if vae else ("upscale_models", "diffusion_models")
+    if name == "auto":
+        prefix = f"relayvsr_flash_vae_{scale}_" if vae else f"relayvsr_{scale}_lightx2v_"
+        formats = ("fp32", "bf16", "fp16") if vae else ("int8_convrot", "bf16", "fp16")
+        choices = relay_choices(vae)
+        name = next((item for fmt in formats for item in choices
+                     if Path(item).name.lower() == f"{prefix}{fmt}.safetensors"), None)
+    path = _resolve_safetensors(name, sources,
+                                f"Select a RelayVSR {scale} {'Flash VAE' if vae else 'model'} in {' or '.join(sources)}.")
+    factor = re.search(r"(?:^|[_-])(x[24])(?=[_.-]|$)", path.name.lower())
+    if factor and factor[1] != scale:
+        raise ValueError(f"{path.name} does not match RelayVSR {scale}.")
+    if ":" in str(path)[len(path.drive):]:
+        raise ValueError("Tela model paths cannot contain a colon outside the drive prefix.")
+    return path
+
+
+def relay_source(source, directory):
+    if torch.is_tensor(source):
+        image = keyframe(source, "RelayVSR (use VIDEO for a sequence)")
+        path = directory / "image.npy"
+        np.save(path, _rgb(image).numpy()[None], allow_pickle=False)
+        return dict(image=str(path), frames=1, fps="0", width=image.shape[1], height=image.shape[0])
+
+    from comfy_api.latest import InputImpl
+    if guide_file(source):
+        path = Path(source.get_stream_source()).resolve()
+    else:
+        # Stage component-backed videos once. File-backed inputs stay on their original clock.
+        path = directory / "source.mp4"
+        source.save_to(str(path))
+        source = InputImpl.VideoFromFile(str(path))
+    width, height = source.get_dimensions()
+    frames, fps = source.get_frame_count(), Fraction(source.get_frame_rate())
+    if min(width, height, frames, fps) <= 0 or not path.is_file():
+        raise ValueError("RelayVSR requires a local video with valid dimensions, frame count and frame rate.")
+    import av
+    with av.open(str(path)) as container:
+        audio_codec = container.streams.audio[0].codec_context.name if container.streams.audio else None
+    start, duration = source.get_active_trim_window()
+    trim = (start, float(frames / fps)) if start or duration else None
+    crop = getattr(source, "get_active_crop_rect", lambda: None)()
+    return dict(video=str(path), frames=frames, fps=str(fps), width=width, height=height,
+                audio_codec=audio_codec, trim=trim, crop=crop)
+
+
+def relay_output(directory, job):
+    if not job.get("video"):
+        return None, torch.from_numpy(np.load(directory / "image-output.npy", allow_pickle=False)).float().div_(255)
+    from comfy_api.latest import InputImpl
+    from . import video_io
+    interrupt = model_management.throw_exception_if_processing_interrupted
+    clip = directory / "clip.mp4"
+    dimensions = (job["width"] * job["scale"], job["height"] * job["scale"])
+    video_io.verify(clip, job["frames"], interrupt, fps=Fraction(job["fps"]), dimensions=dimensions)
+    interrupt()
+    target = directory.with_suffix(".mp4")
+    clip.replace(target)
+    return InputImpl.VideoFromFile(str(target)), None
+
+
 def controlnet_choices():
     return _scan_safetensors(_CONTROLNET_SOURCES)
 
@@ -198,6 +265,113 @@ def video_components(components, output_frames, sound):
     return images[:count] if indices is None else images, count, indices, sound
 
 
+class FileGuide:
+    """Read a file-backed Comfy video in short intervals, retaining crop and trim."""
+    def __init__(self, video):
+        self.video = video
+        width, height = video.get_dimensions()
+        self.shape = (round(video.get_duration() * FPS), height, width, 3)
+
+    def batch(self, start, end):
+        clip = self.video.as_trimmed(start / FPS, (end - start) / FPS, strict_duration=False)
+        images, rate, _ = unpack_video(clip)
+        images = image_batch(images)
+        indices = [min(len(images) - 1, round(i * rate / FPS)) for i in range(end - start)]
+        return images[indices]
+
+
+def guide_file(video):
+    from comfy_api.latest import InputImpl
+    return isinstance(video, InputImpl.VideoFromFile) and isinstance(video.get_stream_source(), str)
+
+
+def guide_sound(video, file_output):
+    if not file_output or not guide_file(video):
+        components = unpack_video(video)
+        return components, components[2]
+    # The standard Video.get_components() also expands the entire RGB track.
+    import av
+    from comfy_extras.nodes_audio import load
+    path = video.get_stream_source()
+    with av.open(path) as container:
+        if not container.streams.audio:
+            return None, None
+    wave, rate = load(path)
+    start, duration = video.get_active_trim_window()
+    wave = wave[:, round(start * rate):round((start + duration) * rate) if duration else None]
+    return None, {"waveform": wave.unsqueeze(0), "sample_rate": rate}
+
+
+def prepare_guide(video, components, frames, sound, file_output):
+    if file_output and components is None and guide_file(video):
+        guide = FileGuide(video)
+        count = min(frames, guide.shape[0])
+        if count < 5:
+            raise ValueError("Reference videos need at least 5 frames at 24 fps.")
+        return guide, count, range(count), sound
+    return video_components(components if components is not None else unpack_video(video), frames, sound)
+
+
+def slice_audio(sound, start, length, *, pad=False):
+    wave, rate = sound
+    first, end = round(start * rate / FPS), round((start + length) * rate / FPS)
+    sliced = wave[..., first:end]
+    if pad and sliced.shape[-1] < end - first:
+        sliced = torch.nn.functional.pad(sliced, (0, end - first - sliced.shape[-1]))
+    return sliced, rate
+
+
+def group_inputs(media, group, total):
+    length = group.plan.input_frames
+    guides = []
+    for (images, count, indices, sound), scope in media.guides:
+        # Full-length global guides follow the output clock. Short and scoped
+        # references keep their own local timeline.
+        start = group.start if count >= total and scope is None else 0
+        size = min(count - start, length)
+        if isinstance(images, FileGuide):
+            indices = range(start, start + size)
+        elif indices is None:
+            images = images[start:start + size]
+        else:
+            indices = indices[start:start + size]
+        if sound is not None and start:
+            sound = slice_audio(sound, start, size, pad=True)
+        guides.append(((images, size, indices, sound), scope))
+    sounds = media.audios
+    if media.audio_mode.startswith("forced"):
+        sounds = [slice_audio(track, group.start, length, pad=True) for track in sounds]
+    return guides, sounds
+
+
+def media_digest(*values):
+    """Include conditioning data in the resume key without copying a video at once."""
+    digest = hashlib.sha256()
+
+    def feed(value):
+        if torch.is_tensor(value):
+            feed((tuple(value.shape), str(value.dtype)))
+            for batch in value.detach().split(8):
+                model_management.throw_exception_if_processing_interrupted()
+                data = batch.cpu().contiguous().view(torch.uint8).numpy()
+                digest.update(memoryview(data).cast("B"))
+        elif isinstance(value, FileGuide):
+            source = Path(value.video.get_stream_source())
+            stat = source.stat()
+            feed((str(source), stat.st_size, stat.st_mtime_ns, value.video.get_active_trim_window(),
+                  value.video.get_active_crop_rect() if hasattr(value.video, "get_active_crop_rect") else None))
+        elif isinstance(value, (list, tuple)):
+            digest.update(b"[")
+            for item in value:
+                feed(item)
+            digest.update(b"]")
+        else:
+            digest.update(repr(value).encode("utf-8") + b"\0")
+
+    feed(values)
+    return digest.hexdigest()
+
+
 def _rgb(image):
     return image[..., :3].detach().to(device="cpu", dtype=torch.float32).clamp(0, 1).mul_(255).round_().byte()
 
@@ -268,12 +442,7 @@ def write_media(directory, frames, mode, pictures, videos, audios, first, last,
         path = directory / f"image-{index}.npy"
         rgb = _rgb(photo).numpy()
         np.save(path, rgb, allow_pickle=False)
-        if ref_image_size == "max":
-            megapixels = (rgb.shape[0] * rgb.shape[1]) / 1048576.0
-        elif ref_image_size == "match":
-            megapixels = float(target_megapixels)
-        else:
-            megapixels = 0.0
+        megapixels = reference_megapixels(ref_image_size, *rgb.shape[:2], target_megapixels)
         refs.append({"file": str(path), "window_mask": 0 if scope is None else 1 << scope,
                      "megapixels": megapixels})
         pins.append(str(frame_pins.get((scope, label), "none")))
@@ -298,7 +467,10 @@ def write_media(directory, frames, mode, pictures, videos, audios, first, last,
         for start in range(0, count, 8):
             model_management.throw_exception_if_processing_interrupted()
             end = min(count, start + 8)
-            source = images[start:end] if indices is None else images[indices[start:end]]
+            if isinstance(images, FileGuide):
+                source = images.batch(indices[start], indices[end - 1] + 1)
+            else:
+                source = images[start:end] if indices is None else images[indices[start:end]]
             mapped[start:end] = _rgb(source).numpy()
         del mapped
         guides.append({"file": str(path), "audio": _save_audio(directory, f"video-audio-{i}", sound, frames) if sound else None,
@@ -441,6 +613,71 @@ def _events(stream):
         yield json.loads(line)
 
 
+class WorkerMemoryError(RuntimeError):
+    def __init__(self, kind, detail):
+        self.kind = kind
+        super().__init__(f"Tela worker exhausted {kind}: {detail}")
+
+
+def memory_failure(log):
+    # Match native format_oom and Python allocation errors only. A bare
+    # std::bad_alloc may be a heap invariant failure, not host exhaustion.
+    if re.search(r"no space left|disk full|ffmpeg|broken pipe", log, re.I):
+        return None
+    if re.search(r"GPU \d+(?: \([^\n]+\))? out of memory|CUDA (?:error: )?out of memory|CUDA_ERROR_OUT_OF_MEMORY", log, re.I):
+        return "VRAM"
+    if re.search(r"(?:^|\n)(?:[\w.]*MemoryError|OSError: \[Errno 12\] Cannot allocate memory)(?::|$)", log, re.M):
+        return "RAM"
+    return None
+
+
+def run_group(workdir, engine, settings, plan, report, *, retry, reserve, **preview):
+    try:
+        return run_worker(workdir, engine, settings, plan, report, **preview)
+    except WorkerMemoryError as exc:
+        if not retry:
+            raise
+        kind = exc.kind
+        model_management.throw_exception_if_processing_interrupted()
+        model_management.soft_empty_cache()
+        resources = doctor(engine, settings["device"])
+        vram = min(plan.vram_cap_mib, resources["vram_mib"] - reserve[0])
+        free = min(resources["ram_mib"], system_memory.virtual_memory_available() // 1048576)
+        ram = min(plan.host_cap_mib, free - reserve[1])
+        if vram < plan.gpu_mib or ram < plan.ram_mib:
+            raise
+        # Preserve all generation settings. Only reduce residency headroom,
+        # and never loosen the user's cap or opt into a new RAM override.
+        options = []
+        for opt in settings["options"]:
+            if opt.startswith("vram-budget="):
+                value = min(int(opt.split("=")[1][:-2]), vram)
+                if kind == "VRAM":
+                    value = max(plan.gpu_mib, value - 512)
+                opt = f"vram-budget={value}mb"
+            elif opt.startswith("ram-budget="):
+                value = min(int(opt.split("=")[1][:-2]), ram)
+                if kind == "RAM":
+                    value = max(plan.ram_mib, value - 1024)
+                opt = f"ram-budget={value}mb"
+            options.append(opt)
+        if options == settings["options"] and not settings["preview_frames"]:
+            raise
+    report({"phase": "warning", "message": f"{kind} allocation failed. Retrying this group once without live previews."})
+    # The first process has exited. Keep its input files but isolate event
+    # streams, timing logs and any partially written outputs.
+    fresh = workdir / "retry"
+    fresh.mkdir()
+    result = run_worker(fresh, engine, dict(settings, options=options, preview_frames=0), plan, report, **preview)
+    for name in ("clip.mp4", "audio.npy", "anchor.png", "overlap.npy", "latent.safetensors"):
+        target = workdir / name
+        if (fresh / name).exists():
+            (fresh / name).replace(target)
+        else:
+            target.unlink(missing_ok=True)
+    return dict(result, retried=kind)
+
+
 def run_worker(directory, runtime, job, plan, report, preview_method="auto",
                preview_max_resolution=768, preview_jpeg_quality=80, preview_taeh3_model="auto"):
     config = directory / "job.json"
@@ -458,6 +695,14 @@ def run_worker(directory, runtime, job, plan, report, preview_method="auto",
     pending_preview = None
     preview_enabled = preview_pool is not None
     done = None
+    # Device-wide free memory includes the native worker, unlike PyTorch's
+    # allocator counters. Poll sparingly and never fail a render on telemetry.
+    next_probe = 0
+    started = time.monotonic()
+    startup_ms = None
+    free_min = {}
+    stage_free = {}
+    stage = "load"
     bar = utils.ProgressBar(1)
     try:
         process_settings = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
@@ -471,6 +716,19 @@ def run_worker(directory, runtime, job, plan, report, preview_method="auto",
                 while True:
                     model_management.throw_exception_if_processing_interrupted()
                     exited = process.poll() is not None
+                    if not exited and "device" in job and time.monotonic() >= next_probe:
+                        try:
+                            ram = system_memory.virtual_memory_available() // 1048576
+                            vram = torch.cuda.mem_get_info(job["device"])[0] // 1048576
+                            free_min = {"ram": min(ram, free_min.get("ram", ram)),
+                                        "vram": min(vram, free_min.get("vram", vram))}
+                            sample = stage_free.setdefault(stage, {})
+                            sample["ram"] = min(ram, sample.get("ram", ram))
+                            sample["vram"] = min(vram, sample.get("vram", vram))
+                            next_probe = time.monotonic() + 0.5
+                        except (OSError, RuntimeError, ValueError):
+                            next_probe = float("inf")
+                            LOGGER.debug("Tela free-memory probe unavailable", exc_info=True)
                     if preview_future and preview_future.done():
                         try:
                             report({"phase": "preview", **preview_meta, **preview_future.result()})
@@ -482,12 +740,18 @@ def run_worker(directory, runtime, job, plan, report, preview_method="auto",
                         preview_future = None
                     for event in _events(events):
                         phase = event["phase"]
+                        if phase in ("encode", "sample", "decode", "output", "calibrate"):
+                            stage = phase
+                        if startup_ms is None:
+                            startup_ms = round((time.monotonic() - started) * 1000)
                         captured = False
                         if phase == "step":
                             event.update(step_location(event["index"], event["total"], plan,
                                                        sampler=job.get("sampler", "euler")))
                             bar.update_absolute(event["index"] + 1, event["total"])
                             captured = event.pop("preview", False)
+                        elif phase == "upscale":
+                            bar.update_absolute(event["completed"], event["total"])
                         elif phase == "sample":
                             _verify_windows(log_path, plan)
                             bar.update_absolute(0, max(1, event["total"]))
@@ -523,13 +787,21 @@ def run_worker(directory, runtime, job, plan, report, preview_method="auto",
             detail = _tail(log_path)
             LOGGER.error("Tela worker failed:\n%s", detail)
             last = next((line.strip() for line in reversed(detail.splitlines()) if line.strip()), "")
+            reason = memory_failure(detail)
+            if reason:
+                raise WorkerMemoryError(reason, last)
             raise RuntimeError(f"Tela worker exited with code {process.returncode}: {last or 'No result was returned.'}")
-        _verify_windows(log_path, plan, require_report=len(plan.windows) > 1)
+        if not job.get("relayvsr"):
+            _verify_windows(log_path, plan, require_report=len(plan.windows) > 1)
     finally:
         if preview_pool:
             preview_pool.shutdown(wait=False, cancel_futures=True)
     if not done["timings_match"]:
         report({"phase": "warning", "message": "Tela's live step events differ from its final timing report."})
+    done["min_free_mib"] = free_min
+    done["stage_free_mib"] = stage_free
+    done["startup_ms"] = startup_ms
+    done["worker_ms"] = round((time.monotonic() - started) * 1000)
     return done
 
 
@@ -567,3 +839,17 @@ def outputs(directory, result, frames, fixed_audio, *, audio_mode="generate"):
         rate = result["audio_rate"]
         waveform = torch.zeros(1, 2, round(frames * rate / FPS), dtype=torch.float32)
     return latent, {"waveform": waveform, "sample_rate": rate}, pictures
+
+
+def file_outputs(directory, target, audio_info, *, return_audio, return_latent):
+    from comfy_api.latest import InputImpl
+
+    latent = None
+    if return_latent:
+        latent = {"samples": torch.from_numpy(np.load(directory / "latent.npy", allow_pickle=False)).unsqueeze(0)}
+    audio = None
+    if return_audio and audio_info:
+        pcm, rate, channels = audio_info
+        samples = np.fromfile(pcm, dtype="<f4").reshape(-1, channels)
+        audio = {"waveform": torch.from_numpy(samples.T).unsqueeze(0), "sample_rate": rate}
+    return (latent, audio, None), InputImpl.VideoFromFile(str(target))

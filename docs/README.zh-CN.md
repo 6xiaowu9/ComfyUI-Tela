@@ -7,9 +7,13 @@
 ## 安装与接线
 
 1. 将本目录放入 `ComfyUI/custom_nodes`，重启 ComfyUI，添加 `Tela H3 Sampler`。
-2. 添加 **Tela Engine Manager**，点击 **Check Engine** 查看状态，点击 **Auto Install** 安装官方 Tela 0.5.20，或在已安装旧版本时点击 **Update to 0.5.20** 一键升级。首次采样时也会自动安装缺失的引擎（驱动支持 CUDA 13.0+ 时自动选择 `cu134`，否则选择 `cu128`，也可用 `TELA_CUDA=cu134|cu128` 指定）。若已有兼容引擎，可设置 `TELA_EXECUTABLE` 指向其 CLI 文件；`TELA_AUTO_DOWNLOAD=0` 可关闭自动下载。原生 FL2VA 首尾帧解码与 ControlNet 控制媒体读取需要 `ffmpeg` 和 `ffprobe` 在 ComfyUI 的 `PATH` 中。
+2. 添加 **Tela Engine Manager**。节点会通过 `nvidia-smi` 检测宿主机驱动 CUDA 版本并显示选包依据（驱动 CUDA 13.0+ 默认选择 `cu134`，否则选择 `cu128`；可在节点下拉框手动切换，或通过 `TELA_CUDA=cu134|cu128` 锁定）。点击 **Refresh Versions** 查询官方最新稳定版，选择兼容版本后点击 **Install & Switch** 开始下载，支持进度、速率显示以及 **Pause / Resume**（基于 HTTP Range 断点续传）和 **Cancel / Discard Partial**。如需加载本地官方压缩包（`.zip`、`.tar.gz`、`.tgz`），可直接点击 **Import Local .zip / .tar.gz** 或拖拽文件导入（如需禁用可在服务端设置 `TELA_ALLOW_ENGINE_UPLOAD=0`）。在本机 `localhost` / `127.0.0.1` 访问时，也可点击 **Browse…** 或粘贴绝对路径加载压缩包、安装目录或 `bin/tela.exe`（Linux 为 `bin/tela`）。
 3. 将 H3 checkpoint、文本编码器、视频 VAE 和音频 VAE 放到 ComfyUI 对应的模型目录并在节点上选中。视频 VAE 需要为 Tela 支持的视频生成 VAE；参考条件需要编码器权重，官方 INT8 ConvRot Video VAE 自带。
-4. 在采样器设置 **Width** 和 **Height**。在 **Tela Window** 填写提示词和 **Length**，接到采样器的 **Windows**，再按需要接入媒体。将 `Images` 和 `Audio` 接到 `Create Video`，帧率设为 24 fps，再接 `Save Video`。
+4. 在采样器设置 **Width** 和 **Height**。在 **Tela Window** 填写提示词和 **Length**，接到采样器的 **Windows**，再按需要接入媒体。将 `Images` 和 `Audio` 接到 `Create Video`，帧率设为 24 fps，再接 `Save Video`。将采样器的 **Render Info** 输出接到 **Tela Render Info**（`ComfyTelaStatus`）可独立查看实时状态、显存/内存/磁盘估算、窗口切分表与警告信息，节点同时支持一键复制并向下游输出 `JSON` 字符串。
+
+**高级覆盖节点（`Tela Advanced Options`）**　主节点 `Tela H3 Sampler` 保留模型、分辨率、窗口、`attention`、`scheduler`、`ref_image_size`、`execution_mode`、`group_size`、`continuation`（默认 `overlap_video`）、`return_latent`、`archive_latents`、种子/步数、固定音轨、`Legacy Sampler`、自定义 `sigmas` 及媒体/效果接线；仅需覆盖默认值时挂载 **Tela Advanced Options**（`ComfyTelaAdvancedOptions`）到 `Advanced Options`：`native_sampler`（默认 `euler`）、`window_count`（默认 `match_inputs`）、`reference_selection`（默认 `mentioned`）、`audio_mode`（默认 `generate`）、`output_mode`（默认 `auto`）、显存/内存预算与预留（预留默认 `0`）、`cfg`、仅连线输入 `negative_prompt`、`video_shift`、`audio_shift`、`swiglu_quant`（默认 `false`）、`spark_reblock_reuse`、`plato_key`、`keyframe_until`、`prompt_only_refs`、`use_guide_audio`、`audio_lock_window`、`resume_groups`、`retry_group_oom`。
+
+**长视频**　由于 **Output Mode** 默认 `auto`，断开 Images 并直接连接 **Video → Save Video** 即可流式输出 H.264 MP4（需要 FFmpeg 的 libx264 编码器、ffprobe，有声视频还需 AAC）。默认 `native` 一次完成原生多窗口采样，也可直接在主节点切换为 `grouped`（续跑与 OOM 重试开关在 **Tela Advanced Options** 中）。详见[实验性分组执行](PARAMETERS.zh-CN.md#长视频)与[三窗 API 示例](long-video.api.json)。
 
 | 接线 | 显示的模式 |
 | --- | --- |
@@ -20,6 +24,8 @@
 
 模式是对实际送入 Tela 的条件的说明。模型的 safetensors 文件头可在 `comfyui_tela.model_capability` 或 `reference_mode` 声明 `T2VA`、`FL2VA`、`Ref2VA`、`Hybrid`。有明确声明时做兼容检查。未声明时按实际输入执行并显示状态。普通参考接线按端口编号顺序分配，Hybrid 的首尾锚点追加在普通参考图之后。固定输出音轨使用 `source_audio`，按目标视频长度裁切或补静音。单参考视频加单独参考音频时，Tela 会把外接音频作为该视频的参考音轨。
 
+**视频超分**　将 H3 Sampler 的 **Video** 或 **Load Video** 接到 [Tela RelayVSR](PARAMETERS.zh-CN.md#tela-relayvsr)，再接 **Save Video**。可选 ×2 或 ×4，需对应倍率的模型及 Flash VAE。也可输入单张图片。
+
 ## 参数
 
 填写 **Seed** 或接入外部种子，在内置 **Sampler** 下拉框选择采样器。提示词统一在 **Tela Window** 填写，采样器的 **Windows** 必接。多段窗口可以串接，也可以分别接到多个 **Windows** 端口。将采样器的 **Live Preview** 接到 **Tela Live Preview**，可边采样边看画面，也可回看已捕获的采样步。[完整参数说明](https://github.com/6xiaowu9/ComfyUI-Tela/blob/main/docs/PARAMETERS.zh-CN.md)
@@ -28,5 +34,5 @@
 
 ```sh
 python -m unittest discover -s tests -v
-node --check web/tela.js
+node --input-type=module --check < web/tela.js
 ```

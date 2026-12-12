@@ -1,6 +1,6 @@
 """Input routing and the preflight plan shared by canvas and API requests."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 import math
 import re
@@ -17,6 +17,18 @@ MIN_WINDOW_FRAMES = 39
 HISTORY_SAMPLERS = ("res_multistep", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde", "er_sde")
 TWO_STAGE_SAMPLERS = ("res_2s",)
 SAMPLERS = ("euler", "lcm", "piflow", "res_2s", "euler_ancestral") + HISTORY_SAMPLERS
+
+
+def reference_megapixels(mode, height, width, target_mp):
+    """Per-picture ABI budget, including Tela 0.5.20's --ref :max short-edge cap."""
+    if mode == "max":
+        scale = min(1.0, 2048 / min(width, height))
+        return width * scale * height * scale / MIB
+    if mode == "match":
+        return float(target_mp)
+    if mode == "auto":
+        return 0.0
+    raise ValueError("Unknown reference image sizing mode.")
 
 
 def ordered(inputs):
@@ -478,7 +490,7 @@ def layout(frames, window_frames, overlap):
     return tuple((start, start + length) for start in (*range(0, tail, stride), tail))
 
 
-def total_frames_for_windows(count, window_frames, overlap):
+def total_frames_for_windows(count, window_frames, overlap, *, grouped=False):
     """Compute total clip frames on the H3 17n+5 grid from connected window entries."""
     if count < 1:
         raise ValueError("Connect at least one Tela Window.")
@@ -493,7 +505,7 @@ def total_frames_for_windows(count, window_frames, overlap):
     stride_tokens = min(window_tokens - 5, max(5, (window_tokens - wanted + 2) // 5 * 5))
     stride = stride_tokens // 5 * 17
     total = window_frames + (count - 1) * stride
-    if total > MAX_INPUT_FRAMES:
+    if total > MAX_INPUT_FRAMES and not grouped:
         raise ValueError(f"Total frames ({total}) across {count} windows exceeds the maximum ({MAX_INPUT_FRAMES}).")
     return total
 
@@ -512,6 +524,10 @@ class Workload:
     picture_megapixels: float = 0.0
     reference_loads: tuple = ()  # (picture megapixels, guide dimensions, audio durations) per window
 
+    guide_rgb_sizes: tuple = ()  # (bytes per frame, count, window scope) for grouped disk-backed guides
+    file_output: bool = False
+    return_latent: bool = False
+
     def reference_tokens(self, length, patches, pictures, guides, audio):
         ref_video = 0
         for width, height, frames in guides:
@@ -527,21 +543,47 @@ class Workload:
                              for size in pictures) or patches
         return picture_tokens + ref_video + audio_tokens
 
-    def estimate(self, length, windowed):
+    def vram_stages(self, length):
         patches = self.width // 32 * (self.height // 32)
         loads = self.reference_loads or (((self.picture_megapixels,) * self.pictures, self.guides, self.audio_seconds),)
         references = max(self.reference_tokens(length, patches, *load) for load in loads)
         tokens = patches * latent_length(length) + references + 256
         # The native estimator reserves 400 MiB + 2560 MiB and 78 KiB/row.
         # The cap also includes the 450 MiB the engine reserves for context.
-        gpu = (400 + 2560 + 450) * MIB + tokens * 78 * 1024
-        # Raw native RGB and CPU Comfy IMAGE plus transfer staging. This is
-        # an estimate, as the engine maps checkpoint weights on demand.
-        fixed = self.media_bytes + self.width * self.height * self.frames * 18 + self.model_buffer_bytes
-        window_latent = self.width // 16 * (self.height // 16) * latent_length(length) * 24 * 4
-        full_latent = self.width // 16 * (self.height // 16) * latent_length(self.frames) * 24 * 4
-        host = fixed + full_latent * (4 if windowed else 2) + window_latent * (12 if windowed else 4)
-        return gpu, host
+        base = (400 + 2560 + 450) * MIB
+        # Tela 0.5.20 video_vae.cpp: FP16 canvas (17+5), previous
+        # overlap (5), RGB8 output (17). The tile workspace is adaptive.
+        decode_rgb = self.width * self.height * 3 * ((17 + 5 + 5) * 2 + 17)
+        return {"sampling": base + tokens * 78 * 1024, "decode": base + decode_rgb}
+
+    def stage_estimates(self, length, windowed):
+        gpu = max(self.vram_stages(length).values())
+        pixels = self.width * self.height
+        latent_frame = self.width // 16 * (self.height // 16) * 24 * 4
+        window_latent = latent_frame * latent_length(length)
+        full_latent = latent_frame * latent_length(self.frames)
+        base = self.media_bytes + self.model_buffer_bytes
+        for frame_bytes, count, _ in self.guide_rgb_sizes:
+            base += frame_bytes * (min(count, self.frames) + 8 * 12)
+        sampling = base + full_latent * (4 if windowed else 2) + window_latent * (12 if windowed else 4)
+        if not self.file_output:
+            # Preserve the existing conservative full-tensor estimate.
+            return gpu, {"images": sampling + pixels * self.frames * 18}
+
+        # render() owns the entire RGB buffer and latent until the encoder
+        # exits. The parent reads optional outputs only after the worker exits.
+        rgb = pixels * self.frames * 3
+        audio = math.ceil(self.frames / FPS * 48000) * 2 * 4 if self.with_audio else 0
+        return gpu, {
+            "sampling": sampling + audio,
+            "decode": base + rgb + 2 * full_latent + window_latent * 4 + audio,
+            "encode": base + rgb + full_latent + pixels * 48 + 256 * MIB + audio,
+            "output": self.media_bytes + (full_latent if self.return_latent else 0) + 3 * audio,
+        }
+
+    def estimate(self, length, windowed):
+        gpu, stages = self.stage_estimates(length, windowed)
+        return gpu, max(stages.values())
 
 
 @dataclass(frozen=True)
@@ -557,6 +599,8 @@ class WindowPlan:
     available_vram_mib: int
     available_ram_mib: int
     host_cap_mib: int
+    stages_mib: dict
+    gpu_stages_mib: dict
 
     def display(self, prompts):
         result = asdict(self)
@@ -569,7 +613,7 @@ class WindowPlan:
 
 
 def plan_windows(work, prompt_count, resources, *, policy="auto", manual_frames=90, overlap=22,
-                 blend="auto", vram_limit=0, vram_reserve=512, ram_reserve=2048, exact_count=None):
+                 blend="auto", vram_limit=0, vram_reserve=512, ram_reserve=2048, exact_count=None, ram_limit=0, fit_one_window=False):
     if not (5 <= work.frames <= MAX_INPUT_FRAMES and (work.frames - 5) % 17 == 0
             and work.width > 0 and work.height > 0 and work.width % 32 == work.height % 32 == 0):
         raise ValueError("Use H3 geometry with width and height divisible by 32 and length on the 17n+5 frame grid.")
@@ -577,7 +621,7 @@ def plan_windows(work, prompt_count, resources, *, policy="auto", manual_frames=
         raise ValueError("Window overlap must be positive.")
     if policy not in ("auto", "manual", "single") or blend not in ("auto", "pin", "average", "warmup"):
         raise ValueError("Invalid window policy or overlap blend.")
-    if min(vram_reserve, ram_reserve, vram_limit) < 0:
+    if min(vram_reserve, ram_reserve, vram_limit, ram_limit) < 0:
         raise ValueError("Resource limits and reserves must be nonnegative.")
     if exact_count is not None and exact_count < prompt_count:
         raise ValueError(f"Strict window count is {exact_count}, but there are {prompt_count} prompts.")
@@ -586,6 +630,8 @@ def plan_windows(work, prompt_count, resources, *, policy="auto", manual_frames=
     if vram_limit:
         vram = min(vram, vram_limit)
     ram = max(0, visible_ram - ram_reserve)
+    if ram_limit:
+        ram = min(ram, ram_limit)
     if policy == "manual":
         if not MIN_WINDOW_FRAMES <= manual_frames < work.frames or overlap >= manual_frames:
             raise ValueError(f"Manual window length must be at least {MIN_WINDOW_FRAMES}, less than the clip length, and greater than its overlap.")
@@ -609,8 +655,13 @@ def plan_windows(work, prompt_count, resources, *, policy="auto", manual_frames=
         if len(windows) < prompt_count:
             continue
         actual = windows[0][1]
-        gpu, cpu = (math.ceil(value / MIB) for value in work.estimate(actual, len(windows) > 1))
-        sizes.append((gpu, cpu))
+        # For a single multi-prompt input first find a feasible grid.
+        # plan_groups subsequently budgets each complete worker, including its tail.
+        probe = replace(work, frames=actual) if fit_one_window else work
+        gpu_bytes, stages = probe.stage_estimates(actual, not fit_one_window and len(windows) > 1)
+        stages_mib = {name: math.ceil(value / MIB) for name, value in stages.items()}
+        gpu, cpu = math.ceil(gpu_bytes / MIB), max(stages_mib.values())
+        sizes.append((gpu, cpu, max(stages, key=stages.get)))
         if gpu > vram or cpu > ram:
             continue
         tail_delta = abs(windows[-2][1] - windows[-1][0] - overlap) if len(windows) > 1 else 0
@@ -619,7 +670,8 @@ def plan_windows(work, prompt_count, resources, *, policy="auto", manual_frames=
             best = (score, WindowPlan(
                 work.frames, actual, overlap, ("average" if work.guides or any(load[1] for load in work.reference_loads)
                                               else "pin") if blend == "auto" else blend,
-                windows, gpu, cpu, vram, visible_gpu, visible_ram, ram,
+                windows, gpu, cpu, vram, visible_gpu, visible_ram, ram, stages_mib,
+                {k: math.ceil(v / MIB) for k, v in work.vram_stages(actual).items()},
             ))
             if len(windows) == 1:
                 break
@@ -629,11 +681,61 @@ def plan_windows(work, prompt_count, resources, *, policy="auto", manual_frames=
         if exact_count is not None:
             raise ValueError(f"Tela cannot fit exactly {exact_count} windows with these frame and overlap settings. Change the clip length, Window Length or Window Overlap.")
         raise ValueError(f"{prompt_count} prompts need at least {prompt_count} windows. This configuration yields at most {max_windows}.")
-    gpu, cpu = min(sizes, key=lambda cost: max(cost[0] - vram, cost[1] - ram))
+    gpu, cpu, stage = min(sizes, key=lambda cost: max(cost[0] - vram, cost[1] - ram))
     context = f" for exactly {exact_count} windows" if exact_count is not None else ""
     if cpu > ram:
-        raise ValueError(f"Insufficient estimated system RAM{context}: {cpu} MiB needed and {ram} MiB available after reserve. Full-clip media buffers also require RAM.")
+        hint = "Reduce group size or resolution." if work.file_output else "Try Video output without Images."
+        raise ValueError(f"Insufficient estimated system RAM{context}: {stage} needs {cpu} MiB, "
+                         f"but the cap after reserve is {ram} MiB. {hint}")
     raise ValueError(f"Insufficient estimated CUDA VRAM{context}: {gpu} MiB needed and {vram} MiB available under the cap. Lower the resolution or adjust the window or cap.")
+
+
+@dataclass(frozen=True)
+class RenderGroup:
+    offset: int  # first global window index
+    start: int
+    skip: int  # frames already emitted by the preceding group
+    plan: WindowPlan
+
+
+def plan_groups(work, windows, resources, *, group_size, **settings):
+    """Keep the global H3 grid intact, including the overlap at group boundaries."""
+    if not work.file_output or work.return_latent or group_size < 0 or not windows:
+        raise ValueError("Grouped rendering requires Video without Return Latent and a nonnegative group size.")
+    if settings.get("blend", "auto") == "auto":
+        settings["blend"] = "average" if work.guides or any(load[1] for load in work.reference_loads) else "pin"
+    groups = []
+    offset = 0
+    while offset < len(windows):
+        start = windows[offset][0]
+        skip = windows[offset - 1][1] - start if offset else 0
+        limit = min(group_size or len(windows), len(windows) - offset, MAX_INPUT_FRAMES // 17 + 1)
+        for count in range(limit, 0, -1):
+            local = tuple((a - start, b - start) for a, b in windows[offset:offset + count])
+            frames = local[-1][1]
+            if frames > MAX_INPUT_FRAMES:
+                continue
+            try:
+                loads = work.reference_loads
+                if len(loads) == len(windows):
+                    loads = loads[offset:offset + count]
+                files = tuple(item for item in work.guide_rgb_sizes
+                              if item[2] is None or offset <= item[2] < offset + count)
+                local_work = replace(work, frames=frames, reference_loads=loads, guide_rgb_sizes=files)
+                plan = plan_windows(local_work, count, resources,
+                                    policy="single" if count == 1 else "manual", exact_count=count, **settings)
+            except ValueError:
+                if count == 1:
+                    raise
+                continue
+            if plan.windows != local:
+                raise ValueError("Group layout differs from the global H3 grid.")
+            groups.append(RenderGroup(offset, start, skip, plan))
+            offset += count
+            break
+        else:
+            raise ValueError("A single window exceeds the native frame limit.")
+    return groups
 
 
 def step_location(unit, total, plan, *, sampler="euler"):
@@ -665,3 +767,132 @@ def step_location(unit, total, plan, *, sampler="euler"):
     if unit < warmup * count:
         return {"step": unit % warmup + 1, "steps": base, "window": unit // warmup + 1, "windows": count}
     return {"step": warmup + (unit - warmup * count) // count + 1, "steps": base, "joint": True, "windows": count}
+
+
+def group_audio_mode(mode, lock, start, frames):
+    """Translate a global half-open interval to the worker's millisecond clock."""
+    if not lock:
+        return mode
+    lo, hi = map(_parse_time_ms, lock.split("-"))
+    origin = round(start * 1000 / FPS)
+    left = max(lo, origin)
+    right = min(hi, round((start + frames) * 1000 / FPS))
+    if right <= left:
+        return "generate"
+    return f"forced:{left - origin}ms-{right - origin}ms"
+
+
+@dataclass(frozen=True)
+class GroupMedia:
+    prompts: tuple
+    pictures: tuple
+    guides: tuple
+    audios: tuple
+    first: object
+    last: object
+    pins: dict
+    prompt_refs: str
+    audio_mode: str
+    mode: str
+
+
+def group_media(group, total, parts, pictures, guides, audios, audio_scopes, first, last, pins,
+                prompt_sheets, prompt_guides, audio_mode, audio_lock, capability, continuation):
+    """Rebase selected reference tags and masks without copying media."""
+    offset = group.offset
+    end = offset + len(group.plan.windows)
+    length = group.plan.input_frames
+    is_first = group.start == 0
+    is_last = group.start + length == total
+    anchor = not is_first and continuation == "anchor"
+    mode = group_audio_mode(audio_mode, audio_lock, group.start, length)
+    mapping, local_pins, slots = {}, {}, []
+    images, videos, tracks = [], [], []
+
+    def visible(scope):
+        return scope is None or offset <= scope < end
+
+    def local(scope):
+        return scope - offset if scope is not None else None
+
+    for i, (image, name, scope) in enumerate(pictures):
+        if not visible(scope):
+            continue
+        mapping[f"<Picture {i + 1}>"] = f"<Picture {len(images) + 1}>"
+        if i in prompt_sheets:
+            slots.append(f"s{len(images)}")
+        pin = pins.get((scope, name))
+        if pin is not None:
+            pos = pin - group.start
+            if not 0 <= pos < length or (anchor and pos == 0):
+                raise ValueError(f"Keyframe {pin} conflicts with the group boundary or continuation anchor.")
+            local_pins[(local(scope), name)] = pos
+        images.append((image, name, local(scope)))
+    local_first = first if is_first else None
+    local_last = last if is_last else None
+    if local_first is not None:
+        mapping[f"<Picture {len(pictures) + 1}>"] = f"<Picture {len(images) + 1}>"
+    if local_last is not None:
+        source = len(pictures) + 1 + int(first is not None)
+        dest = len(images) + 1 + int(local_first is not None or anchor)
+        mapping[f"<Picture {source}>"] = f"<Picture {dest}>"
+
+    audio_id = kept_audio = 0
+    for i, (guide, scope) in enumerate(guides):
+        sound = guide[3] is not None
+        audio_id += int(sound)
+        if not visible(scope):
+            continue
+        mapping[f"<Video {i + 1}>"] = f"<Video {len(videos) + 1}>"
+        if i in prompt_guides:
+            slots.append(f"g{len(videos)}")
+        videos.append((guide, local(scope)))
+        if sound:
+            kept_audio += 1
+            mapping[f"<Audio {audio_id}>"] = f"<Audio {kept_audio}>"
+    for sound, scope in zip(audios, audio_scopes, strict=True):
+        audio_id += 1
+        if not visible(scope) or (audio_lock and mode == "generate"):
+            continue
+        if scope is not None and len(group.plan.windows) > 1:
+            raise ValueError("Tela has no window mask for standalone audio. Use one window per group or a global track.")
+        kept_audio += 1
+        mapping[f"<Audio {audio_id}>"] = f"<Audio {kept_audio}>"
+        tracks.append(sound)
+    video_count = len(videos) + int(not is_first and continuation == "overlap_video")
+    if video_count > 16:
+        raise ValueError("The overlap guide would exceed Tela's 16-video limit.")
+    if len(tracks) == video_count == 1:
+        raise ValueError("One group would automatically bind an independent audio reference to a video.")
+    if mode.startswith("forced") and not tracks:
+        raise ValueError("Each forced audio group needs a global independent track.")
+
+    def rewrite(match):
+        if match[0] not in mapping:
+            raise ValueError(f"{match[0]} falls outside its group or audio lock interval. Check prompt references.")
+        return mapping[match[0]]
+
+    prompts = tuple(REFERENCE_TAG.sub(rewrite, part) for part in parts[offset:end])
+    route = reference_mode(local_first is not None or anchor or bool(local_pins), local_last is not None,
+                           bool(images), bool(video_count), bool(tracks), capability)
+    return GroupMedia(prompts, tuple(images), tuple(videos), tuple(tracks), local_first, local_last,
+                      local_pins, ",".join(slots), mode, route)
+
+
+def relay_chunk_frames(media, scale, maximum, interval, ram_mib):
+    """Bound host-side RGB storage. Tela retains the last result until the next render returns."""
+    pixels = media["height"] * media["width"]
+    output = pixels * scale * scale
+    if "video" not in media:
+        if (ram_mib - 2048) * MIB < output * 15:
+            raise RuntimeError("Insufficient RAM for the RelayVSR IMAGE output.")
+        return 1
+    # Leave 2 GiB for the host, plus encoder lookahead and color conversion.
+    available = (ram_mib - 2048) * MIB - output * 48
+    bound = min(maximum, available // (6 * (pixels + output)))
+    if bound < min(2, media["frames"]):
+        raise RuntimeError("Insufficient RAM for RelayVSR. Reduce scale or input resolution.")
+    if bound >= media["frames"]:
+        return media["frames"]
+    # Align the shared boundary frame to the native keyframe stride where possible.
+    return 1 + ((bound - 1) // interval) * interval if bound > interval else bound

@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import time
 
 
 RGB = c.POINTER(c.c_uint8)
@@ -83,6 +84,7 @@ class NativeAPI:
         self.abi_version = getattr(library, f"{prefix}_abi_version")
         self.open_ex = getattr(library, f"{prefix}_open_ex")
         self.get_output_spec = getattr(library, f"{prefix}_get_output_spec")
+        self.get_audio_latent = getattr(library, f"{prefix}_get_audio_latent", None)
         self.render = getattr(library, f"{prefix}_render")
         self.set_progress = getattr(library, f"{prefix}_set_progress")
         self.error = getattr(library, f"{prefix}_error")
@@ -110,6 +112,10 @@ def bind_api(library):
     api.open_ex.restype = c.c_void_p
     api.get_output_spec.argtypes = [c.c_void_p, c.POINTER(OutputSpec)]
     api.get_output_spec.restype = c.c_int
+    if api.get_audio_latent is not None:
+        api.get_audio_latent.argtypes = [c.c_void_p, c.POINTER(PCM), c.POINTER(c.c_size_t),
+                                        c.POINTER(c.c_int), c.POINTER(c.c_int)]
+        api.get_audio_latent.restype = c.c_int
     api.render.argtypes = [c.c_void_p, c.POINTER(Inputs), c.POINTER(Outputs)]
     api.render.restype = c.c_int
     api.set_progress.argtypes = [c.c_void_p, CALLBACK, c.c_void_p]
@@ -132,7 +138,7 @@ def _native_option(option, *, utf8_paths=False):
     key, _, value = option.partition("=")
     if os.name == "nt" and key in {
         "checkpoint", "text-encoder", "video-vae", "video-vae-decode", "audio-vae",
-        "tokenizer", "first-frame", "last-frame", "lora", "plato-key",
+        "tokenizer", "first-frame", "last-frame", "lora", "plato-key", "upscaler",
     }:
         try:
             encoded = value.encode("mbcs")
@@ -245,7 +251,22 @@ class PreviewCapture:
                     raise RuntimeError(f"CUDA preview read failed ({code}).")
 
 
-def _write_outputs(directory, job, output, np):
+def _audio_latent(api, engine, np):
+    # Optional ABI 5 extension. The returned buffer belongs to the live engine.
+    if api.get_audio_latent is None:
+        return None
+    data, count, dims, ndim = PCM(), c.c_size_t(), (c.c_int * 4)(), c.c_int()
+    if api.get_audio_latent(engine, c.byref(data), c.byref(count), dims, c.byref(ndim)):
+        raise RuntimeError(_native_error(api, engine))
+    if not data and not count.value:
+        return None
+    shape = tuple(dims[:3])
+    if not data or ndim.value != 3 or shape[:2] != (32, 2) or shape[2] < 1 or math.prod(shape) != count.value:
+        raise RuntimeError("Invalid Tela H3 audio latent.")
+    return np.ctypeslib.as_array(data, shape=shape)
+
+
+def _write_outputs(directory, job, output, np, audio_latent=None):
     shape = (24, (job["frames"] - 5) // 17 * 5 + 2, job["height"] // 16, job["width"] // 16)
     if ((output.width, output.height, output.frame_count) != (job["width"], job["height"], job["frames"])
             or not output.frames or not output.latent or output.latent_floats != math.prod(shape)):
@@ -253,8 +274,28 @@ def _write_outputs(directory, job, output, np):
     fp_shape = (output.frame_count, output.height, output.width, 3)
     frames = np.ctypeslib.as_array(output.frames, shape=(math.prod(fp_shape),)).reshape(fp_shape)
     latent = np.ctypeslib.as_array(output.latent, shape=(output.latent_floats,)).reshape(shape)
-    np.save(directory / "frames.npy", frames, allow_pickle=False)
-    np.save(directory / "latent.npy", latent, allow_pickle=False)
+    if job.get("file_output"):
+        if __package__:
+            from .video_io import encode_rgb
+        else:
+            from video_io import encode_rgb
+        encode_rgb(directory / "clip.mp4", frames[job["skip"]:])
+        if job.get("anchor_index") is not None:
+            from PIL import Image
+            Image.fromarray(frames[job["anchor_index"]]).save(directory / "anchor.png")
+        if job.get("overlap_index") is not None:
+            np.save(directory / "overlap.npy", frames[job["overlap_index"]:], allow_pickle=False)
+    else:
+        np.save(directory / "frames.npy", frames, allow_pickle=False)
+    if job.get("return_latent", True):
+        np.save(directory / "latent.npy", latent, allow_pickle=False)
+    if job.get("archive_latents"):
+        from safetensors.numpy import save_file
+        tensors = {"video": latent}
+        if audio_latent is not None:
+            tensors["audio"] = audio_latent
+        save_file(tensors, str(directory / "latent.safetensors"),
+                  metadata={"format": "tela_av_latent_v1", "family": "h3"})
     rate = 32000
     if output.audio and output.audio_samples > 0 and output.audio_rate > 0:
         audio = np.ctypeslib.as_array(output.audio, shape=(output.audio_samples * 2,)).reshape(-1, 2)
@@ -263,10 +304,94 @@ def _write_outputs(directory, job, output, np):
     return rate
 
 
+def _relay_chunks(job, np):
+    """Share one keyframe between calls. Feed the encoder each source frame once."""
+    if not job.get("video"):
+        yield np.load(job["image"], allow_pickle=False), 0
+        return
+
+    import av
+    batch = np.empty((job["chunk_frames"], job["height"], job["width"], 3), dtype=np.uint8)
+    with av.open(job["video"]) as container:
+        count = skip = decoded = 0
+        trim, crop = job.get("trim"), job.get("crop")
+        stream = container.streams.video[0]
+        if trim:
+            start = int(trim[0] / stream.time_base)
+            if start:
+                container.seek(start, stream=stream)
+        for frame in container.decode(stream):
+            if trim:
+                if frame.pts < start:
+                    continue
+                if decoded >= job["frames"]:
+                    break
+            rgb = frame.to_ndarray(format="rgb24")
+            if crop:
+                x, y, w, h = crop
+                rgb = rgb[y:y+h, x:x+w]
+            if rgb.shape != batch.shape[1:]:
+                raise ValueError("RelayVSR requires a fixed input resolution.")
+            batch[count] = rgb
+            count += 1
+            decoded += 1
+            if count == len(batch):
+                yield batch, skip
+                batch[0] = batch[-1]
+                count = skip = 1
+        if count > skip:
+            yield batch[:count], skip
+
+
+def _render_relay(directory, job, api, engine, emit, np):
+    from fractions import Fraction
+    if __package__:
+        from .video_io import encode_chunks
+    else:
+        from video_io import encode_chunks
+
+    fps = Fraction(job["fps"])
+    w, h = job["width"], job["height"]
+    out_w, out_h = w * job["scale"], h * job["scale"]
+    completed = peak = 0
+
+    def upscale():
+        nonlocal completed, peak
+        for batch, skip in _relay_chunks(job, np):
+            rgb = batch.ctypes.data_as(RGB)
+            inputs = Inputs(frames=len(batch), seed=job["seed"])
+            if job.get("video"):
+                inputs.guide, inputs.guide_frames = rgb, len(batch)
+                inputs.guide_width, inputs.guide_height, inputs.guide_fps = w, h, float(fps)
+            else:
+                inputs.sheet, inputs.sheet_width, inputs.sheet_height = rgb, w, h
+            result = Outputs()
+            if api.render(engine, c.byref(inputs), c.byref(result)):
+                raise RuntimeError(_native_error(api, engine))
+            shape = (len(batch), out_h, out_w, 3)
+            if (not result.frames or (result.frame_count, result.height, result.width) != shape[:3]):
+                raise RuntimeError("RelayVSR returned incomplete frames or the wrong scale.")
+            peak = max(peak, result.peak_bytes)
+            # This pointer belongs to Tela and expires on the next render.
+            yield np.ctypeslib.as_array(result.frames, shape=shape)[skip:]
+            completed += len(batch) - skip
+            emit({"phase": "upscale", "completed": completed, "total": job["frames"]})
+
+    if job.get("video"):
+        encode_chunks(directory / "clip.mp4", upscale(), out_w, out_h, fps, job["video"], job["audio_codec"], job.get("trim"))
+    else:
+        for frames in upscale():
+            np.save(directory / "image-output.npy", frames, allow_pickle=False)
+    if completed != job["frames"]:
+        raise RuntimeError(f"RelayVSR decoded {completed} frames, expected {job['frames']}. Check the source timeline.")
+    emit({"phase": "done", "completed": completed, "peak_mib": round(peak / 1048576), "timings_match": True})
+
+
 def render(directory, job, api):
     import numpy as np
 
-    inputs, keep_alive = _inputs(job, np)
+    relay = job.get("relayvsr", False)
+    inputs, keep_alive = (None, None) if relay else _inputs(job, np)
     options = (c.c_char_p * len(job["options"]))(*(
         _native_option(value, utf8_paths=api.utf8_paths) for value in job["options"]
     ))
@@ -303,12 +428,20 @@ def render(directory, job, api):
             except Exception as error:
                 callback_error = str(error)
 
-        engine = api.open_ex(options, len(options), progress, None)
+        started = time.monotonic()
+        engine = api.open_ex(options, len(options), CALLBACK() if relay else progress, None)
+        open_ms = round((time.monotonic() - started) * 1000)
         if not engine:
             raise RuntimeError(_native_error(api, None))
         try:
             spec = OutputSpec()
-            if api.get_output_spec(engine, c.byref(spec)) or (spec.family, spec.latent_c, spec.fps) != (b"h3", 24, 24):
+            if api.get_output_spec(engine, c.byref(spec)):
+                raise RuntimeError(_native_error(api, engine))
+            if relay:
+                if spec.family != b"relayvsr":
+                    raise ValueError("Select a RelayVSR checkpoint and matching Flash VAE.")
+                return _render_relay(directory, job, api, engine, emit, np)
+            if (spec.family, spec.latent_c, spec.fps) != (b"h3", 24, 24):
                 raise RuntimeError("Select a Tela-compatible MiniMax H3 audio-video checkpoint.")
             result = Outputs()
             if api.render(engine, c.byref(inputs), c.byref(result)):
@@ -321,8 +454,9 @@ def render(directory, job, api):
                 for observed, returned in zip(times, native_times)
             )
             emit({"phase": "output"})
-            rate = _write_outputs(directory, job, result, np)
-            emit({"phase": "done", "audio_rate": rate, "completed": len(native_times),
+            audio_latent = _audio_latent(api, engine, np) if job.get("archive_latents") else None
+            rate = _write_outputs(directory, job, result, np, audio_latent)
+            emit({"phase": "done", "open_ms": open_ms, "audio_rate": rate, "completed": len(native_times),
                   "timings_match": timings_match, "peak_mib": round(result.peak_bytes / 1048576)})
         finally:
             api.set_progress(engine, CALLBACK(), None)
@@ -349,4 +483,6 @@ def main():
 
 
 if __name__ == "__main__":
+    # ComfyUI's isolated Windows Python may omit the script directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     main()

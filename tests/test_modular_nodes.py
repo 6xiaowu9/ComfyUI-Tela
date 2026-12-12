@@ -1,0 +1,358 @@
+import asyncio
+import importlib
+import importlib.util
+import inspect
+import json
+from pathlib import Path
+import sys
+import types
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parent.parent
+PKG = "comfyui_tela_testpkg"
+
+
+def _build_stubs():
+    stubs = {}
+
+    class _Item:
+        def __init__(self, kind, id_name, **kwargs):
+            self.kind = kind
+            self.id = id_name
+            self.kwargs = kwargs
+
+    def _make_type(kind):
+        class _Type:
+            @staticmethod
+            def Input(id_name, *args, **kwargs):
+                return _Item(kind, id_name, args=args, **kwargs)
+
+            @staticmethod
+            def Output(id_name, *args, **kwargs):
+                return _Item(kind, id_name, args=args, **kwargs)
+        return _Type
+
+    io_mod = types.SimpleNamespace(
+        ComfyNode=type("ComfyNode", (), {}),
+        Schema=lambda **kwargs: types.SimpleNamespace(**kwargs),
+        NodeOutput=lambda *args, **kwargs: types.SimpleNamespace(args=args, kwargs=kwargs),
+        Custom=lambda name: _make_type(name),
+        Combo=_make_type("COMBO"),
+        Int=_make_type("INT"),
+        Float=_make_type("FLOAT"),
+        Boolean=_make_type("BOOLEAN"),
+        String=_make_type("STRING"),
+        Image=_make_type("IMAGE"),
+        Video=_make_type("VIDEO"),
+        Audio=_make_type("AUDIO"),
+        Latent=_make_type("LATENT"),
+        Sampler=_make_type("SAMPLER"),
+        Sigmas=_make_type("SIGMAS"),
+        MultiType=types.SimpleNamespace(
+            Input=lambda first, types_list, **kwargs: _Item(
+                "MULTI", first.id if isinstance(first, _Item) else first, inner=first, types=types_list, **kwargs
+            )
+        ),
+        Autogrow=types.SimpleNamespace(
+            TemplatePrefix=lambda item, **kwargs: (item, kwargs),
+            Input=lambda id_name, **kwargs: _Item("AUTOGROW", id_name, **kwargs),
+        ),
+        Hidden=types.SimpleNamespace(unique_id="UNIQUE_ID", dynprompt="DYNPROMPT"),
+    )
+    comfy_api = types.ModuleType("comfy_api")
+    comfy_api_latest = types.ModuleType("comfy_api.latest")
+    comfy_api_latest.io = io_mod
+    comfy_api_latest.ComfyExtension = type("ComfyExtension", (), {})
+    comfy_api.latest = comfy_api_latest
+
+    comfy_mod = types.ModuleType("comfy")
+    for name in ("latent_formats", "model_management", "model_sampling", "samplers", "sd", "system_memory", "utils"):
+        sub = types.ModuleType(f"comfy.{name}")
+        setattr(comfy_mod, name, sub)
+        stubs[f"comfy.{name}"] = sub
+    comfy_mod.model_management.InterruptProcessingException = type("InterruptProcessingException", (Exception,), {})
+
+    class _RouteTable:
+        def __init__(self):
+            self.handlers = {}
+
+        def get(self, path):
+            return lambda fn: self.handlers.setdefault(("GET", path), fn)
+
+        def post(self, path):
+            return lambda fn: self.handlers.setdefault(("POST", path), fn)
+
+    aiohttp_mod = types.ModuleType("aiohttp")
+    aiohttp_mod.web = types.SimpleNamespace(
+        json_response=lambda data, status=200: types.SimpleNamespace(data=data, status=status),
+    )
+
+    folder_paths = types.ModuleType("folder_paths")
+    folder_paths.get_filename_list = lambda _cat: []
+    folder_paths.models_dir = None
+
+    server_mod = types.ModuleType("server")
+    server_mod.PromptServer = types.SimpleNamespace(instance=types.SimpleNamespace(routes=_RouteTable(), client_id=None))
+
+    latent_preview = types.ModuleType("latent_preview")
+    numpy_mod = types.ModuleType("numpy")
+    pil_mod = types.ModuleType("PIL")
+    pil_mod.Image = types.SimpleNamespace()
+    torch_mod = types.ModuleType("torch")
+
+    stubs.update({
+        "comfy_api": comfy_api,
+        "comfy_api.latest": comfy_api_latest,
+        "comfy": comfy_mod,
+        "aiohttp": aiohttp_mod,
+        "folder_paths": folder_paths,
+        "server": server_mod,
+        "latent_preview": latent_preview,
+        "numpy": numpy_mod,
+        "PIL": pil_mod,
+        "torch": torch_mod,
+    })
+    return stubs
+
+
+def _load_package():
+    stubs = _build_stubs()
+    saved = {name: sys.modules.get(name) for name in list(sys.modules) if name == PKG or name.startswith(PKG + ".")}
+    for name in stubs:
+        saved.setdefault(name, sys.modules.get(name))
+        sys.modules[name] = stubs[name]
+    try:
+        spec = importlib.util.spec_from_file_location(
+            PKG, ROOT / "__init__.py", submodule_search_locations=[str(ROOT)]
+        )
+        pkg = importlib.util.module_from_spec(spec)
+        sys.modules[PKG] = pkg
+        spec.loader.exec_module(pkg)
+        node = importlib.import_module(f"{PKG}.node")
+        runtime = importlib.import_module(f"{PKG}.runtime")
+        return pkg, node, runtime, saved
+    except BaseException:
+        _restore_modules(saved)
+        raise
+
+
+def _restore_modules(saved):
+    for name in list(sys.modules):
+        if name == PKG or name.startswith(PKG + "."):
+            sys.modules.pop(name, None)
+    for name, original in saved.items():
+        if original is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = original
+
+
+def _input_default(item):
+    if item.kind == "MULTI" and hasattr(item.kwargs.get("inner"), "kwargs"):
+        return item.kwargs["inner"].kwargs.get("default")
+    return item.kwargs.get("default")
+
+
+class ModularNodesAndRoutesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.pkg, cls.node, cls.runtime, cls._saved = _load_package()
+
+    @classmethod
+    def tearDownClass(cls):
+        _restore_modules(cls._saved)
+
+    def test_extension_registers_status_and_advanced_options_nodes(self):
+        ext = asyncio.run(self.pkg.comfy_entrypoint())
+        nodes = asyncio.run(ext.get_node_list())
+        ids = {cls.define_schema().node_id for cls in nodes}
+        expected = {
+            "ComfyTelaH3Sampler", "ComfyTelaWindow", "ComfyTelaAdvancedOptions",
+            "ComfyTelaLoraLoader", "ComfyTelaDialLoader", "ComfyTelaControlNet",
+            "ComfyTelaPreview", "ComfyTelaStatus",
+            "ComfyTelaEngineManager", "ComfyTelaModelInspector", "ComfyTelaRelayVSR",
+        }
+        self.assertEqual(ids, expected)
+
+    def test_sampler_and_advanced_options_schema_and_defaults(self):
+        schema = self.node.TelaH3Sampler.define_schema()
+        input_map = {item.id: item for item in schema.inputs}
+        input_ids = list(input_map)
+        self.assertEqual(input_ids, [
+            "checkpoint", "text_encoder", "video_vae", "audio_vae",
+            "width", "height", "windows",
+            "attention", "scheduler", "ref_image_size",
+            "execution_mode", "group_size", "continuation", "return_latent", "archive_latents",
+            "seed", "steps",
+            "first_frame", "last_frame", "reference_images", "reference_videos", "reference_audios",
+            "source_audio", "sampler", "sigmas",
+            "loras", "dials", "controlnet", "advanced_options",
+        ])
+        self.assertEqual(_input_default(input_map["ref_image_size"]), "auto")
+        self.assertEqual(_input_default(input_map["execution_mode"]), "native")
+        self.assertEqual(_input_default(input_map["group_size"]), 6)
+        self.assertEqual(_input_default(input_map["continuation"]), "overlap_video")
+        self.assertIs(_input_default(input_map["return_latent"]), False)
+        self.assertIs(_input_default(input_map["archive_latents"]), False)
+
+        output_ids = [item.id for item in schema.outputs]
+        self.assertEqual(output_ids, ["video_latent", "audio", "images", "preview", "video", "status"])
+
+        adv_schema = self.node.TelaAdvancedOptions.define_schema()
+        adv_map = {item.id: item for item in adv_schema.inputs}
+        adv_inputs = list(adv_map)
+        self.assertEqual(len(adv_inputs), len(set(adv_inputs)))
+        self.assertTrue(set(adv_inputs).isdisjoint(set(input_ids)))
+        self.assertEqual(set(adv_inputs), {
+            "native_sampler", "window_count", "reference_selection", "audio_mode", "output_mode",
+            "vram_limit_gb", "ram_budget_gb", "video_vram_reserve_gb", "video_ram_reserve_gb",
+            "cfg", "negative_prompt", "video_shift", "audio_shift",
+            "swiglu_quant", "spark_reblock_reuse", "plato_key",
+            "keyframe_until", "prompt_only_refs",
+            "use_guide_audio", "audio_lock_window",
+            "resume_groups", "retry_group_oom",
+        })
+        self.assertEqual(_input_default(adv_map["native_sampler"]), "euler")
+        self.assertEqual(_input_default(adv_map["window_count"]), "match_inputs")
+        self.assertEqual(_input_default(adv_map["reference_selection"]), "mentioned")
+        self.assertEqual(_input_default(adv_map["audio_mode"]), "generate")
+        self.assertEqual(_input_default(adv_map["output_mode"]), "auto")
+        self.assertEqual(_input_default(adv_map["video_vram_reserve_gb"]), 0.0)
+        self.assertEqual(_input_default(adv_map["video_ram_reserve_gb"]), 0.0)
+        self.assertIs(_input_default(adv_map["swiglu_quant"]), False)
+        self.assertTrue(adv_map["negative_prompt"].kwargs.get("force_input"))
+        self.assertTrue(adv_map["negative_prompt"].kwargs.get("optional"))
+
+        # Sampler execute() defaults match when TelaAdvancedOptions is disconnected.
+        params = inspect.signature(self.node.TelaH3Sampler.execute).parameters
+        self.assertEqual(params["native_sampler"].default, "euler")
+        self.assertEqual(params["window_count"].default, "match_inputs")
+        self.assertEqual(params["reference_selection"].default, "mentioned")
+        self.assertEqual(params["audio_mode"].default, "generate")
+        self.assertEqual(params["output_mode"].default, "auto")
+        self.assertEqual(params["continuation"].default, "overlap_video")
+        self.assertEqual(params["video_vram_reserve_gb"].default, 0.0)
+        self.assertEqual(params["video_ram_reserve_gb"].default, 0.0)
+        self.assertIs(params["swiglu_quant"].default, False)
+
+    def test_advanced_options_validates_and_emits_typed_dict(self):
+        defaults = self.node.TelaAdvancedOptions.execute().args[0]
+        self.assertEqual(defaults["_kind"], "advanced")
+        self.assertEqual(defaults["native_sampler"], "euler")
+        self.assertEqual(defaults["window_count"], "match_inputs")
+        self.assertEqual(defaults["reference_selection"], "mentioned")
+        self.assertEqual(defaults["audio_mode"], "generate")
+        self.assertEqual(defaults["output_mode"], "auto")
+        self.assertEqual(defaults["video_vram_reserve_gb"], 0.0)
+        self.assertEqual(defaults["video_ram_reserve_gb"], 0.0)
+        self.assertIs(defaults["swiglu_quant"], False)
+        self.assertEqual(defaults["negative_prompt"], "")
+
+        out = self.node.TelaAdvancedOptions.execute(
+            native_sampler="res_2s", window_count="auto", reference_selection="connected",
+            audio_mode="forced", output_mode="video",
+            vram_limit_gb=12.0, ram_budget_gb=32.0, cfg=2.5, negative_prompt="blurry",
+            video_shift=10.0, swiglu_quant=True, keyframe_until=0.4, audio_lock_window="0.4s-1.2s",
+        ).args[0]
+        self.assertEqual(out["native_sampler"], "res_2s")
+        self.assertEqual(out["negative_prompt"], "blurry")
+        self.assertIs(out["swiglu_quant"], True)
+
+        for bad in (
+            {"native_sampler": "unknown_sampler"},
+            {"window_count": "fixed"},
+            {"reference_selection": "all"},
+            {"audio_mode": "mute"},
+            {"output_mode": "gif"},
+            {"cfg": 0.5},
+            {"video_shift": 0.0},
+            {"keyframe_until": 1.5},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.node.TelaAdvancedOptions.execute(**bad)
+
+        with self.assertRaises(ValueError):
+            self.node._unpack_options({"_kind": "other"}, "advanced", "Tela Advanced Options")
+        with self.assertRaises(ValueError):
+            self.node._unpack_options("bad", "advanced", "Tela Advanced Options")
+
+    def test_status_display_outputs_json_and_fingerprint(self):
+        status_schema = self.node.TelaStatusDisplay.define_schema()
+        self.assertEqual([item.id for item in status_schema.inputs], ["status"])
+        self.assertEqual([item.id for item in status_schema.outputs], ["json"])
+
+        summary = {"mode": "T2VA", "engine": "0.5.20", "frames": 90, "note": "中文"}
+        out = self.node.TelaStatusDisplay.execute(summary)
+        self.assertEqual(json.loads(out.args[0]), summary)
+        self.assertIn("中文", out.args[0])
+        self.assertEqual(out.kwargs["ui"], {"tela_status": [summary]})
+
+        fp_default = self.node.TelaH3Sampler.fingerprint_inputs()
+        self.assertNotEqual(fp_default, fp_default)  # NaN because default output_mode is auto
+        fp_bad = self.node.TelaH3Sampler.fingerprint_inputs(advanced_options="not-a-dict")
+        self.assertNotEqual(fp_bad, fp_bad)
+
+    def test_engine_routes_cuda_pause_and_cancel(self):
+        self.node._ROUTE_SERVERS.clear()
+        self.node.register_routes()
+        handlers = sys.modules["server"].PromptServer.instance.routes.handlers
+
+        def make_request(query=None, body="", remote="127.0.0.1", host="127.0.0.1:8188"):
+            async def _text():
+                return body
+            return types.SimpleNamespace(
+                query=query or {}, text=_text, remote=remote, host=host,
+                headers={}, content_type="application/json",
+            )
+
+        fake_cuda = {
+            "variant": "cu128", "detected_variant": "cu128", "source": "nvidia-smi",
+            "locked": False, "driver_cuda": "12.8", "driver_version": "570.12",
+            "supported": ["cu128", "cu134"], "warning": "",
+        }
+        fake_engine = self.runtime.Runtime(Path("/x/tela.exe"), Path("/x/tela.dll"), Path("/x"), "0.5.20")
+        paused_status = {
+            "phase": "paused", "version": "0.5.19", "asset": "tela-windows-x86_64-cu128.zip",
+            "variant": "cu128", "bytes": 100, "total": 1000, "message": "Paused",
+        }
+        with patch.object(self.runtime, "cuda_info", return_value=fake_cuda), \
+                patch.object(self.runtime, "install_status", return_value=paused_status), \
+                patch.object(self.runtime, "pending_download", return_value=paused_status), \
+                patch.object(self.runtime, "installed_versions", return_value=["0.5.20"]), \
+                patch.object(self.runtime, "installed_variants", return_value={"0.5.20": "cu128"}), \
+                patch.object(self.runtime, "discover", return_value=fake_engine), \
+                patch.object(self.node.backend, "cuda_device", return_value=0), \
+                patch.object(self.runtime, "doctor", return_value={"version": "0.5.20", "abi": 5, "gpu": "RTX"}):
+            resp = asyncio.run(handlers[("GET", "/comfy-tela/engine")](make_request({"progress": "1"})))
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.data["version"], "0.5.20")  # Active version preserved
+            self.assertTrue(resp.data["paused_state"])
+            self.assertEqual(resp.data["paused"]["version"], "0.5.19")
+            self.assertEqual(resp.data["cuda"]["driver_cuda"], "12.8")
+            self.assertTrue(resp.data["allow_upload"])
+
+            remote_resp = asyncio.run(handlers[("GET", "/comfy-tela/engine")](make_request(remote="192.168.1.50", host="192.168.1.10:8188")))
+            self.assertTrue(remote_resp.data["allow_upload"])
+            self.assertFalse(remote_resp.data["allow_local"])
+
+            dual_stack_resp = asyncio.run(handlers[("GET", "/comfy-tela/engine")](make_request(remote="::ffff:127.0.0.1", host="0.0.0.0:8188")))
+            self.assertTrue(dual_stack_resp.data["allow_local"])
+
+            with patch.dict(self.node.os.environ, {"TELA_ALLOW_ENGINE_UPLOAD": "0"}):
+                disabled_resp = asyncio.run(handlers[("GET", "/comfy-tela/engine")](make_request()))
+                self.assertFalse(disabled_resp.data["allow_upload"])
+
+        with patch.object(self.runtime, "pause_download", side_effect=RuntimeError("No active engine download to pause.")):
+            resp = asyncio.run(handlers[("POST", "/comfy-tela/engine/pause")](make_request()))
+            self.assertEqual(resp.status, 409)
+
+        with patch.object(self.runtime, "cancel_download", return_value={"phase": "cancelling"}):
+            resp = asyncio.run(handlers[("POST", "/comfy-tela/engine/cancel")](make_request(body=json.dumps({}))))
+            self.assertEqual(resp.status, 202)
+            self.assertEqual(resp.data["phase"], "cancelling")
+
+
+if __name__ == "__main__":
+    unittest.main()
