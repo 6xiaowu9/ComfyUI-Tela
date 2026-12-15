@@ -83,6 +83,12 @@ def read_header(stream):
     return Header(metadata, header, 8 + size, _revision(stat))
 
 
+def is_unpruned_adaln(tensors):
+    """Detect unpruned Comfy-Org H3 checkpoints that rely on Tela 0.5.21+ load-time AdaLN projection."""
+    root = "" if ("adaln_t_table" in tensors or "time_embedder.proj_in.weight" in tensors) else "model.diffusion_model."
+    return (root + "adaln_t_table") not in tensors and (root + "time_embedder.proj_in.weight") in tensors
+
+
 def capability(metadata):
     names = {"t2va": "T2VA", "fl2va": "FL2VA", "ref2va": "Ref2VA", "hybrid": "Hybrid"}
     values = {
@@ -169,6 +175,7 @@ def inspect(path):
             raise ValueError("Checkpoint changed during inspection. Retry the check.")
     return {
         "capability": capability(header.metadata),
+        "unpruned_adaln": is_unpruned_adaln(header.tensors),
         "revision": header.revision,
         "findings": findings,
         "repairable": len(replacements),

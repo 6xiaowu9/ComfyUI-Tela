@@ -404,7 +404,7 @@ class RuntimeTests(unittest.TestCase):
             tokenizer.mkdir(parents=True)
             for filename in ("vocab.json", "merges.txt"):
                 (tokenizer / filename).touch()
-            for version in ("0.5.5", "0.5.6", "0.5.7", "0.5.12", "0.5.16", "0.5.19", "0.5.20"):
+            for version in ("0.5.5", "0.5.6", "0.5.7", "0.5.12", "0.5.16", "0.5.19", "0.5.20", "0.5.21"):
                 with self.subTest(version=version):
                     cli = CompletedProcess([], 0, f"sfumato tela {version} (abi v5)\n", "")
                     native = CompletedProcess([], 0, "5\n", "")

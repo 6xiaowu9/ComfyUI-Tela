@@ -15,7 +15,7 @@
 | Ref Image Size (`ref_image_size`) | Reference image sizing. Defaults to `auto` (Tela native default); `match` targets the output video pixel budget; `max` caps the short edge at 2048 px without enlarging small images. Applies to global and window reference pictures, excluding first/last frames and videos. |
 | Execution Mode (`execution_mode`) | Defaults to `native` continuous render, or experimental `grouped` sequential rendering. See [Long video](#long-video). |
 | Windows Per Group (`group_size`) | Upper bound (`0–212`, default `6`) per group in `grouped` mode; `0` fits as many windows as budgets allow. |
-| Group Continuation (`continuation`) | Cross-group strategy in `grouped` mode (`overlap_video`, `anchor`, or `independent`; defaults to `overlap_video`). |
+| Group Continuation (`continuation`) | Cross-group strategy in `grouped` mode (`overlap_video`, `extend` on `0.5.21+`, `anchor`, or `independent`; defaults to `overlap_video`). |
 | Return Latent (Video) (`return_latent`) | Defaults to `false`. Return `video_latent` (and allow preview regeneration) in native `video` mode. |
 | Archive Latents (Video) (`archive_latents`) | Defaults to `false`. Save `base.mp4`, full H3 latent safetensors, and `manifest.json` under `output/tela_latents/`. |
 | Seed (`seed`) | Defaults to `1` with built-in `control_after_generate` (`fixed` / `increment` / `decrement` / `randomize`). Both controls disable automatically when an external `INT` is linked. |
@@ -28,13 +28,14 @@
 | LoRAs (`loras`) | Optional. Connect **Tela LoRA Loader** to apply multiple LoRAs with per-LoRA strengths in order. |
 | Dials (`dials`) | Optional (Tela 0.5.20+). Connect **Tela Dial Loader** to apply training-free steering vectors (`--dial`). |
 | ControlNet (`controlnet`) | Optional (Tela 0.5.20+, single window). Connect **Tela ControlNet** for depth, pose, or Canny structure control (`--controlnet` / `--control`). |
+| Guidance (`guidance`) | Optional (Tela 0.5.21+, single window). Connect **Tela Guidance** for composable CFG (`--guidance`) and Skip-Layer Guidance (`--slg`). |
 | Advanced Options (`advanced_options`) | Optional. Connect **Tela Advanced Options** to override `Sampler`, `Window Count`, `Reference Selection`, `Audio Mode`, `Output Mode`, VRAM/RAM budgets and reserves, CFG, socket-only Negative Prompt, shifts, quantization, Spark Reblock Reuse, Plato Key, keyframe release, Prompt-Only Refs, reference video audio tweaks, and grouped resume/OOM retry. |
 
 Outputs in slot order: **Video Latent** (`0`), **Audio** (`1`), **Images** (`2`), **Live Preview** (`3`), **Video** (`4`), and **Render Info** (`5`). Connect **Render Info** (`5`) to **Tela Render Info** to inspect the inferred reference mode, live phase progress, resource estimates, window layout, and warnings. Checkpoint `.comfy_quant` inspection and repair live on **Tela Model Inspector**.
 
 ## Tela Advanced Options
 
-Optional override node (`ComfyTelaAdvancedOptions`) under `Tela/H3` that connects to `Tela H3 Sampler`'s **Advanced Options** input. When unconnected, the sampler uses the defaults listed below. All 22 inputs are optional; when connected, they override the sampler defaults (**Legacy Sampler** on `Tela H3 Sampler` still takes precedence over **Sampler** when linked). Direct Python callers and legacy API payloads passing these keys inline on `ComfyTelaH3Sampler` remain accepted.
+Optional override node (`ComfyTelaAdvancedOptions`) under `Tela/H3` that connects to `Tela H3 Sampler` or `Tela Video Dub`'s **Advanced Options** input. When unconnected, the sampler uses the defaults listed below. All 24 inputs are optional; when connected, they override the sampler defaults (**Legacy Sampler** on `Tela H3 Sampler` still takes precedence over **Sampler** when linked). Direct Python callers and legacy API payloads passing these keys inline on `ComfyTelaH3Sampler` remain accepted.
 
 | Input | Default | Usage |
 | --- | --- | --- |
@@ -52,7 +53,9 @@ Optional override node (`ComfyTelaAdvancedOptions`) under `Tela/H3` that connect
 | Video Shift · `video_shift` | `12.0` | Video flow clock shift (`0.1–40`). |
 | Audio Shift · `audio_shift` | `3.0` | Audio clock shift (`0.1–40`), still applied when Custom Sigmas are supplied. |
 | SwiGLU Quant · `swiglu_quant` | `false` | Tela 0.5.19+ when disabled. Fused SwiGLU activation quantization in the quantized DiT MLP. Disabled by default (`false` → `swiglu-quant=off`) for finer skin and grain texture on INT8 checkpoints; enable (`true`) on older engines or for maximum quantized throughput. |
-| Spark Reblock Reuse · `spark_reblock_reuse` | `true` | Tela 0.5.20+. Reuse the previous sparse step's block ordering under Spark attention. Disable (`false`) on few-step distilled runs to recompute each sparse step. |
+| Spark Reblock Reuse · `spark_reblock_reuse` | `true` | Tela 0.5.20+. Reuse the previous sparse step's block ordering under Spark attention. Disable (`false`) on few-step distilled runs (`<= 4` steps with multiple windows emits a warning). |
+| Refiner Residency · `refiner_residency` | `auto` | Tela 0.5.21+. `host` keeps H3's text refiner and conditioning projection in ~1.5 GiB of system RAM to free VRAM for `:branch` LoRAs. |
+| CUDA Graph · `cuda_graph` | `off` | Tela 0.5.21+. Opt-in static-shape DiT CUDA Graph capture (`off`, `auto` for `<= 16,384` tokens, or `on`). |
 | Plato Key · `plato_key` | `(none)` | Tela 0.5.19+. Optional Plato Key projection `.safetensors` from `models/plato_keys` or `models/text_encoders` for smaller Qwen3-VL 2B/4B/8B text encoders. |
 | Keyframe Until · `keyframe_until` | `0.0` | `0` retains keyframes throughout. Positive values (`0–1`) release them below this sigma and require a single window. |
 | Prompt-Only Refs · `prompt_only_refs` | `""` | Tela 0.5.20+. Comma-separated image/video references (e.g. `全局图像 1`, `<Video 1>`, or `s0,g0`) sent only to the prompt encoder, skipping Video VAE encoding and DiT reference tokens. Cannot be used on audio refs or pinned/first/last frames. |
@@ -73,7 +76,7 @@ Disconnect **Images** and connect **Video → Save Video** (MP4, codec auto; out
 | VRAM Reserve / RAM Reserve · `video_vram_reserve_gb` / `video_ram_reserve_gb` | Both default to `0.0` GiB in all modes (**Tela Advanced Options**). The planner uses the smaller of the positive budget and free memory after reserve. Connect **Tela Render Info** to view stage estimates, the window table, and minimum system-wide free memory sampled about twice per second during rendering. Short spikes may be missed. |
 | Execution Mode · `execution_mode` | Default `native` (`Tela H3 Sampler`) retains the full RGB buffer in Tela and supports up to 3609 frames. Experimental `grouped` runs sequential workers with native blending inside each group. Motion and audio can change at cuts. |
 | Windows Per Group · `group_size` | Upper bound of `6` by default (`Tela H3 Sampler`). Zero selects the largest group within budget. Reducing group size mainly lowers host RAM. For single-window VRAM pressure reduce window length or resolution. |
-| Group Continuation · `continuation` | Defaults to `overlap_video` (`Tela H3 Sampler`; ignored in `native` mode). `overlap_video` supplies the previous group's raw overlap as a guide for the first window in the next group, requiring explicit multiple **Tela Window** entries, video-reference support, and additional storage. `anchor` uses the previous group's frame at the next group's start as a first frame with a compatible model. `independent` starts each group fresh. The seed is incremented by the zero-based global window offset. Sampling state is not restored across groups. |
+| Group Continuation · `continuation` | Defaults to `overlap_video` (`Tela H3 Sampler`; ignored in `native` mode). `extend` (Tela 0.5.21+) writes a lossless overlap bridge clip (`extend-N.mkv`) and locks those frames in latent space via `--extend` (also locking audio when the overlap is on the `39+51k` grid such as `39` or `90`, and working across FL2VA/Ref2VA/Hybrid checkpoints without consuming a reference video slot). `overlap_video` supplies the previous group's raw overlap as a guide for the first window in the next group, requiring explicit multiple **Tela Window** entries, video-reference support, and additional storage. `anchor` uses the previous group's frame at the next group's start as a first frame with a compatible model. `independent` starts each group fresh. The seed is incremented by the zero-based global window offset. Sampling state is not restored across groups. |
 | Retry Group OOM · `retry_group_oom` | Enabled for grouped mode by default. A confirmed allocation failure can trigger one retry of that group after a fresh resource check, disabling previews or tightening existing budgets. No retry on unknown errors, insufficient resources or unchanged settings. Windows, seed and resolution stay fixed. |
 | Resume Groups · `resume_groups` | Off by default. Retains verified clips, PCM and continuation media under `__tela/jobs` in the ComfyUI user directory on interruption. Requeue with a fixed seed and matching models, settings and group layout. Rebuilds from the first damaged group. Success removes intermediate media. To clear one interrupted job from the plugin directory run `python video_io.py --clear-incomplete /path/to/__tela/jobs/JOB_HASH`. Active jobs are locked. |
 
@@ -193,7 +196,22 @@ Stacks training-free steering vectors (Tela 0.5.20+) and connects to the sampler
 
 ## Tela ControlNet
 
-Configures MiniMax-H3 Fun ControlNet (v1/v2, Tela 0.5.20+) and connects to the sampler's **ControlNet** input. Select a pruned ControlNet `.safetensors` from `models/model_patches` or `models/controlnet`, connect a **Control Media** image or video (depth, pose, or Canny), and set **Strength**, **Start**, and **End** (`0 <= start <= end <= 1`). Requires a single sampling window, INT8/BF16 DiT weights, and `ffmpeg`/`ffprobe` on `PATH`.
+Configures MiniMax-H3 Fun ControlNet (v1/v2, Tela 0.5.20+) and connects to the sampler's **ControlNet** input. Select a pruned ControlNet `.safetensors` from `models/model_patches` or `models/controlnet`, connect a **Control Media** image or video (depth, pose, or Canny), and set **Strength**, **Start**, and **End** (`0 <= start <= end <= 1`). Requires a single sampling window, a pruned INT8/BF16 H3 checkpoint (unpruned Comfy-Org checkpoints are rejected with ControlNet), and `ffmpeg`/`ffprobe` (on `PATH` or via `TELA_FFMPEG` / `TELA_FFPROBE`).
+
+## Tela Guidance
+
+Configures composable CFG guidance (`--guidance`) and Skip-Layer Guidance (`--slg`) for Tela 0.5.21+ and connects to `Tela H3 Sampler` or `Tela Video Dub`'s **Guidance** input (single window only; incompatible with `grouped` mode).
+
+- **CFG stages (`--guidance`, requires `CFG > 1.0` in `Tela Advanced Options`)**: choose `CFG Mode` (`linear`, `zero-star` with optional `Zero-Star Init Zero`, or `apg` with `APG Eta`, `APG Norm Threshold`, and `APG Momentum`), optionally enable `TCFG`, and set `CFG Norm Strength > 0` with `CFG Norm Stage` (`post` or `pre`).
+- **Skip-Layer Guidance (`--slg`)**: enter DiT block indices/ranges in `0..49` in `SLG Blocks` (e.g. `7,8,9` or `7..9`; empty disables SLG), plus `SLG Scale`, `SLG Start`/`SLG End` (`0 <= start <= end <= 1`), and `SLG Rescale`. Cannot be combined with `ControlNet`.
+
+## Tela Video Dub
+
+Lossless Video-to-Audio dubbing (`ComfyTelaVideoDub`, requires Tela 0.5.21+ and `ffmpeg`/`ffprobe` with AAC). Locks 100% of the source video latents via `--dub`, skips Video VAE decoding, generates synchronized stereo audio, and remuxes the original video bitstream with `-c:v copy`.
+
+- Wire a source **Video** (at least 5 frames at 24 fps), describe the target sound/speech in **Prompt**, and optionally connect **Reference Audio** (`<Audio 1>`…), **LoRAs**, **Dials**, **Guidance**, or **Tela Advanced Options**.
+- To preserve a dialogue slice while regenerating surrounding ambience/SFX, connect **Partial Lock Audio** (or omit it to lock from the source video's own track) and set **Audio Lock Window** (e.g. `0.4s-2.8s`) in **Tela Advanced Options**.
+- Outputs the losslessly remuxed **Video**, generated **Audio**, and **Render Info**.
 
 ## Tuning recommendations
 

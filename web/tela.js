@@ -10,6 +10,7 @@ const loraLoaderId = "ComfyTelaLoraLoader";
 const dialLoaderId = "ComfyTelaDialLoader";
 const engineId = "ComfyTelaEngineManager";
 const inspectorId = "ComfyTelaModelInspector";
+const videoDubId = "ComfyTelaVideoDub";
 const eventName = "comfy-tela.status";
 const panels = new WeakMap();
 const viewers = new WeakMap();
@@ -341,7 +342,10 @@ function formatCudaLabel(cuda) {
 function engineLabel(report) {
     const tag = report.variant ? ` (${report.variant})` : "";
     switch (report.phase) {
-        case "ready": return `Tela ${report.version} · ABI ${report.abi} · ${report.gpu} · ${gb(report.vram_mib)} GB VRAM free`;
+        case "ready": {
+            const support = report.gpu_support === "untested" ? " · untested GPU" : "";
+            return `Tela ${report.version} · ABI ${report.abi} · ${report.gpu}${support} · ${gb(report.vram_mib)} GB VRAM free`;
+        }
         case "download": {
             const speed = report.speed_bps ? ` · ${mb(report.speed_bps)} MiB/s` : "";
             return report.total
@@ -1104,8 +1108,13 @@ function renderStatusPlan(panel, plan, engine, gpu) {
 
 function formatModeBadge(info) {
     if (!info?.mode) return "";
-    const parts = [info.mode + (info.controlnet ? " + ControlNet" : "")];
+    const extras = [];
+    if (info.controlnet) extras.push("ControlNet");
+    if (info.guidance) extras.push("Guidance");
+    if (info.slg) extras.push("SLG");
+    const parts = [info.mode + (extras.length ? ` + ${extras.join(" + ")}` : "")];
     if (info.audio_mode === "none") parts.push("no audio");
+    if (info.unpruned_adaln) parts.push("Unpruned AdaLN");
     const skipped = Object.values(info.dropped_references ?? {}).reduce((sum, n) => sum + (Number(n) || 0), 0);
     if (skipped > 0) parts.push(`${skipped} ref skipped`);
     if (info.capability) parts.push(info.capability);
@@ -1137,15 +1146,24 @@ function renderStatusSummary(panel, summary) {
         const resumed = summary.resumed ? ` · ${summary.resumed} resumed` : "";
         panel.msg.className = "tela-tool-msg";
         panel.msg.textContent = `Completed ${summary.plan.input_frames} frames across ${summary.plan.groups ?? 1} group(s)${resumed}.`;
+    } else {
+        panel.resources.textContent = "";
+        panel.resources.hidden = true;
+        panel.windows.hidden = true;
+        panel.msg.className = "tela-tool-msg";
+        const detail = [frames ? `${frames} frames` : "", summary.audio_rate ? `${summary.audio_rate} Hz audio` : ""].filter(Boolean).join(" · ");
+        panel.msg.textContent = `Completed ${summary.mode || "render"}${detail ? ` (${detail})` : ""}.`;
     }
+    const appendResource = line => {
+        panel.resources.textContent = panel.resources.textContent ? `${panel.resources.textContent}\n${line}` : line;
+        panel.resources.hidden = false;
+    };
     if (summary.min_free_mib?.ram != null) {
         const free = summary.min_free_mib;
-        panel.resources.textContent += `\nMin free observed    · RAM ${gb(free.ram)} / VRAM ${gb(free.vram)} GiB`;
-        panel.resources.hidden = false;
+        appendResource(`Min free observed    · RAM ${gb(free.ram)} / VRAM ${gb(free.vram)} GiB`);
     }
     if (summary.latent_archive) {
-        panel.resources.textContent += `\nLatent archive       · output/${summary.latent_archive}`;
-        panel.resources.hidden = false;
+        appendResource(`Latent archive       · output/${summary.latent_archive}`);
     }
     panel.warnings.replaceChildren();
     for (const warning of summary.warnings ?? []) {
@@ -3089,14 +3107,19 @@ function attachModelInspector(node) {
 
     const renderQuant = (report, selected) => {
         reportState = { ...report, selected };
-        capBadge.hidden = !report.capability;
-        if (report.capability) capBadge.textContent = report.capability;
+        const badges = [];
+        if (report.capability) badges.push(report.capability);
+        if (report.unpruned_adaln) badges.push("Unpruned AdaLN (0.5.21+)");
+        capBadge.hidden = !badges.length;
+        if (badges.length) capBadge.textContent = badges.join(" · ");
         findings.replaceChildren();
         if (!report.repairable && !report.blocked) {
             statusBadge.textContent = "Clean";
             statusBadge.className = "tela-badge ok";
             msg.className = "tela-tool-msg";
-            msg.textContent = "All .comfy_quant markers are compatible with Tela.";
+            msg.textContent = report.unpruned_adaln
+                ? "All .comfy_quant markers are compatible with Tela. Unpruned Comfy-Org AdaLN weights load on Tela 0.5.21+ (ControlNet still requires a pruned checkpoint)."
+                : "All .comfy_quant markers are compatible with Tela.";
             findings.hidden = true;
         } else {
             const tone = report.blocked ? "err" : "warn";
@@ -3203,6 +3226,7 @@ app.registerExtension({
         if (kind === dialLoaderId) attachDialLoader(node);
         if (kind === engineId) attachEngineManager(node);
         if (kind === inspectorId) attachModelInspector(node);
+        if (kind === videoDubId) bindSeedWidgets(node);
     },
     async beforeRegisterNodeDef(type, info) {
         if (info.name === statusId) {

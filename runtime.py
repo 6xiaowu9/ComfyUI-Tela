@@ -22,7 +22,7 @@ from urllib.request import Request, urlopen
 import zipfile
 
 
-VERSION = "0.5.20"
+VERSION = "0.5.21"
 ABI = 5
 MIN_PATCH = 5
 ROOT = Path(__file__).resolve().parent
@@ -30,12 +30,12 @@ WORKER = ROOT / "native_worker.py"
 INSTALL_DIR = ROOT / ".runtime"
 CONFIG_PATH = INSTALL_DIR / "config.json"
 RELEASES = {
-    "linux": ("tela-linux-x86_64-cu128.tar.gz", "dab5251d125615d40a5582885b649e90bce7a2dab7bdd65ddb8ecf45065046ca"),
-    "win32": ("tela-windows-x86_64-cu128.zip", "5d75428e4c04ff92f2f535a30825bc18baa607284d01f0b460bff7813f8e86f9"),
+    "linux": ("tela-linux-x86_64-cu128.tar.gz", "6d3f4bfaaa75481b8471010152157d8f2f2cfeca147d4deee3f97a60175ad81f"),
+    "win32": ("tela-windows-x86_64-cu128.zip", "5070637e50f69696ae19f60f13c9c3c858047b8c7a573b9738405f701bc98f30"),
 }
 RELEASES_CU134 = {
-    "linux": ("tela-linux-x86_64-cu134.tar.gz", "6373b491c480e939c54376e5869a8ffdaf061dbabad8d6c7c039af7defee96ee"),
-    "win32": ("tela-windows-x86_64-cu134.zip", "51f6dfc75a0fed0338b61370accd031f584ac8974571079fe7e7d9a59490e8fc"),
+    "linux": ("tela-linux-x86_64-cu134.tar.gz", "591026dd4b57363c82c85073b246552e227e4feb3cea05c5776965d9efb3e7ec"),
+    "win32": ("tela-windows-x86_64-cu134.zip", "44669d715816fa1e16beb6280f7038b1ba4117d0d5d1da2921e0be25feae996b"),
 }
 VALID_CUDA_VARIANTS = ("cu128", "cu134")
 _DOWNLOAD_LOCK = Lock()
@@ -692,8 +692,23 @@ def doctor(runtime, device):
         # doctor may exit nonzero for unrelated optional CLI tools or models.
         data = json.loads(report.stdout)
         gpu, host = data["gpu"], data["host"]
+        build = data.get("build") if isinstance(data.get("build"), dict) else {}
         if data["abi_version"] != ABI or not gpu["ok"]:
-            raise RuntimeError(f"Tela could not initialize CUDA device {device}. Check the NVIDIA driver and device visibility.")
+            detail = gpu.get("kernel_image_error") or ""
+            suffix = f" ({detail})" if detail else ""
+            raise RuntimeError(f"Tela could not initialize CUDA device {device}{suffix}. Check the NVIDIA driver and device visibility.")
+        kernel_ok = gpu.get("kernel_image_ok", True)
+        kernel_error = str(gpu.get("kernel_image_error") or "")
+        archs = str(build.get("cuda_architectures") or "")
+        if kernel_ok is False:
+            cc = gpu.get("cc")
+            arch_hint = f" (built for [{archs}])" if archs else ""
+            cc_hint = f" on sm_{cc}" if cc else ""
+            err_hint = f": {kernel_error}" if kernel_error else ""
+            raise RuntimeError(
+                f"Tela CUDA kernel image is incompatible with device {device}{cc_hint}{arch_hint}{err_hint}. "
+                "Switch CUDA variant (cu128/cu134) or use a matching build."
+            )
         vram, ram = int(gpu["vram_free_mb"]), int(host["ram_avail_mb"])
         total = int(gpu.get("vram_total_mb", vram))
         if vram <= 0 or ram <= 0:
@@ -705,6 +720,8 @@ def doctor(runtime, device):
             "executable": str(runtime.executable), "custom_path": get_custom_executable(),
             "install_dir": str(INSTALL_DIR), "target_version": VERSION,
             "update_available": update_available(runtime.version),
+            "kernel_image_ok": bool(kernel_ok), "kernel_image_error": kernel_error,
+            "cuda_architectures": archs, "gpu_support": str(gpu.get("support") or ""),
             "has_image_tools": all(data.get("media", {}).get(tool) for tool in ("ffmpeg", "ffprobe"))}
 
 

@@ -266,6 +266,14 @@ def _audio_latent(api, engine, np):
     return np.ctypeslib.as_array(data, shape=shape)
 
 
+def _write_dub_outputs(directory, output, np):
+    if not output.audio or output.audio_samples <= 0 or output.audio_rate <= 0:
+        raise RuntimeError("Tela Video Dub returned no generated audio.")
+    audio = np.ctypeslib.as_array(output.audio, shape=(output.audio_samples * 2,)).reshape(-1, 2)
+    np.save(directory / "audio.npy", audio, allow_pickle=False)
+    return output.audio_rate, int(output.width), int(output.height), int(output.frame_count)
+
+
 def _write_outputs(directory, job, output, np, audio_latent=None):
     shape = (24, (job["frames"] - 5) // 17 * 5 + 2, job["height"] // 16, job["width"] // 16)
     if ((output.width, output.height, output.frame_count) != (job["width"], job["height"], job["frames"])
@@ -297,10 +305,24 @@ def _write_outputs(directory, job, output, np, audio_latent=None):
         save_file(tensors, str(directory / "latent.safetensors"),
                   metadata={"format": "tela_av_latent_v1", "family": "h3"})
     rate = 32000
+    audio_array = None
     if output.audio and output.audio_samples > 0 and output.audio_rate > 0:
-        audio = np.ctypeslib.as_array(output.audio, shape=(output.audio_samples * 2,)).reshape(-1, 2)
-        np.save(directory / "audio.npy", audio, allow_pickle=False)
+        audio_array = np.ctypeslib.as_array(output.audio, shape=(output.audio_samples * 2,)).reshape(-1, 2)
+        np.save(directory / "audio.npy", audio_array, allow_pickle=False)
         rate = output.audio_rate
+    if job.get("file_output") and job.get("extend_index") is not None:
+        if __package__:
+            from .video_io import encode_extend_clip
+        else:
+            from video_io import encode_extend_clip
+        start_idx = int(job["extend_index"])
+        ext_frames = frames[start_idx:]
+        ext_audio = None
+        if job.get("extend_audio") and audio_array is not None:
+            sample_start = round(start_idx * rate / 24)
+            sample_count = round(len(ext_frames) * rate / 24)
+            ext_audio = (audio_array[sample_start:sample_start + sample_count], int(rate))
+        encode_extend_clip(directory / "extend.mkv", ext_frames, ext_audio)
     return rate
 
 
@@ -454,10 +476,16 @@ def render(directory, job, api):
                 for observed, returned in zip(times, native_times)
             )
             emit({"phase": "output"})
-            audio_latent = _audio_latent(api, engine, np) if job.get("archive_latents") else None
-            rate = _write_outputs(directory, job, result, np, audio_latent)
-            emit({"phase": "done", "open_ms": open_ms, "audio_rate": rate, "completed": len(native_times),
-                  "timings_match": timings_match, "peak_mib": round(result.peak_bytes / 1048576)})
+            if job.get("dub"):
+                rate, out_w, out_h, out_frames = _write_dub_outputs(directory, result, np)
+                emit({"phase": "done", "open_ms": open_ms, "audio_rate": rate, "width": out_w, "height": out_h,
+                      "frames": out_frames, "completed": len(native_times),
+                      "timings_match": timings_match, "peak_mib": round(result.peak_bytes / 1048576)})
+            else:
+                audio_latent = _audio_latent(api, engine, np) if job.get("archive_latents") else None
+                rate = _write_outputs(directory, job, result, np, audio_latent)
+                emit({"phase": "done", "open_ms": open_ms, "audio_rate": rate, "completed": len(native_times),
+                      "timings_match": timings_match, "peak_mib": round(result.peak_bytes / 1048576)})
         finally:
             api.set_progress(engine, CALLBACK(), None)
             api.close(engine)

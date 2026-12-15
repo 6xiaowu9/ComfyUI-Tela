@@ -28,11 +28,11 @@ class EngineManagerTests(unittest.TestCase):
             return dict(tag_name=tag, assets=[dict(name=self.asset, digest=digest)], **flags)
 
         releases = [release("v0.6.0"), release("v0.5.99", draft=True), release("v0.5.98", prerelease=True),
-                    release("v0.5.97", None), release("v0.5.21"), release("v0.5.4")]
+                    release("v0.5.97", None), release("v0.5.22"), release("v0.5.4")]
         with patch.object(runtime, "urlopen", side_effect=[io.BytesIO(json.dumps(releases).encode()), OSError("offline")]) as fetch:
             catalog = runtime.engine_versions()
             self.assertEqual(catalog["latest"], "0.6.0")
-            self.assertEqual(catalog["available"][:2], ["0.5.21", runtime.VERSION])
+            self.assertEqual(catalog["available"][:2], ["0.5.22", runtime.VERSION])
             self.assertNotIn("0.5.4", catalog["available"])
             self.assertEqual(runtime.engine_versions(), catalog)
             self.assertEqual(fetch.call_count, 1)
@@ -377,3 +377,44 @@ class EngineManagerTests(unittest.TestCase):
             runtime.select_version(version, 0, variant="cu134")
             self.assertIn(asset_134, fetch.call_args.args[0].full_url)
             self.assertEqual(runtime.installed_variants().get(version), "cu134")
+
+    def test_0521_checksums_and_doctor_kernel_image_probe(self):
+        self.assertEqual(runtime.VERSION, "0.5.21")
+        self.assertIn("0.5.20", runtime._PINNED)
+        self.assertIn("0.5.21", runtime._PINNED)
+        for ver in ("0.5.20", "0.5.21"):
+            self.assertEqual(len(runtime._PINNED[ver]), 4)
+
+        fake_engine = runtime.Runtime(self.root / "tela.exe", self.root / "tela.dll", self.root, "0.5.21")
+        bad_payload = json.dumps({
+            "abi_version": 5,
+            "build": {"cuda_toolkit": "13.4", "cuda_architectures": "80;86;89;90;120"},
+            "gpu": {"ok": True, "name": "Tesla T4", "cc": 75, "support": "no_kernel_image",
+                    "kernel_image_ok": False, "kernel_image_error": "cudaErrorNoKernelImageForDevice",
+                    "vram_free_mb": 14000, "vram_total_mb": 15000},
+            "host": {"ram_avail_mb": 32000},
+            "media": {"ffmpeg": True, "ffprobe": True},
+        })
+        ok_payload = json.dumps({
+            "abi_version": 5,
+            "build": {"cuda_toolkit": "13.4", "cuda_architectures": "75;80;86;89;90;120"},
+            "gpu": {"ok": True, "name": "Tesla T4", "cc": 75, "support": "supported",
+                    "kernel_image_ok": True, "kernel_image_error": "",
+                    "vram_free_mb": 14000, "vram_total_mb": 15000},
+            "host": {"ram_avail_mb": 32000},
+            "media": {"ffmpeg": True, "ffprobe": True},
+        })
+
+        class _Proc:
+            def __init__(self, stdout):
+                self.stdout = stdout
+
+        with patch.object(runtime, "_run", return_value=_Proc(bad_payload)):
+            with self.assertRaisesRegex(RuntimeError, "kernel image.*sm_75.*80;86"):
+                runtime.doctor(fake_engine, 0)
+
+        with patch.object(runtime, "_run", return_value=_Proc(ok_payload)):
+            info = runtime.doctor(fake_engine, 0)
+            self.assertTrue(info["kernel_image_ok"])
+            self.assertEqual(info["cuda_architectures"], "75;80;86;89;90;120")
+            self.assertEqual(info["gpu_support"], "supported")

@@ -23,6 +23,7 @@ from comfy import latent_formats, model_management, sd, system_memory, utils
 import folder_paths
 import latent_preview
 
+from . import video_io
 from .runtime import WORKER, doctor
 from .sampling import FPS, frame_length, reference_megapixels, step_location
 
@@ -145,6 +146,86 @@ def relay_path(name, scale, *, vae=False):
         raise ValueError(f"{path.name} does not match RelayVSR {scale}.")
     if ":" in str(path)[len(path.drive):]:
         raise ValueError("Tela model paths cannot contain a colon outside the drive prefix.")
+    return path
+
+
+def dub_source(video, directory):
+    """Resolve a ComfyUI VIDEO to a local file suitable for Tela --dub and lossless remux."""
+    from comfy_api.latest import InputImpl
+    if guide_file(video):
+        start, duration = video.get_active_trim_window()
+        crop = getattr(video, "get_active_crop_rect", lambda: None)()
+        if not start and not duration and not crop:
+            path = Path(video.get_stream_source()).resolve()
+        else:
+            path = directory / "dub-source.mp4"
+            video.save_to(str(path))
+            video = InputImpl.VideoFromFile(str(path))
+    else:
+        path = directory / "dub-source.mp4"
+        video.save_to(str(path))
+        video = InputImpl.VideoFromFile(str(path))
+    width, height = video.get_dimensions()
+    frames, fps = video.get_frame_count(), Fraction(video.get_frame_rate())
+    if min(width, height, frames, fps) <= 0 or not path.is_file():
+        raise ValueError("Video Dub requires a video with valid dimensions, frame count, and frame rate.")
+    frames_24 = round(frames * FPS / fps)
+    if frames_24 < 5:
+        raise ValueError("Video Dub requires at least 5 frames at 24 fps.")
+    video_codec = ""
+    try:
+        import av
+        with av.open(str(path)) as container:
+            if container.streams.video:
+                video_codec = (container.streams.video[0].codec_context.name or "").lower()
+    except Exception:
+        video_codec = ""
+    container_ext = ".mp4" if not video_codec or video_codec in ("h264", "hevc", "av1", "mpeg4", "vp9") else ".mkv"
+    return {"video": str(path), "width": width, "height": height, "frames": frames,
+            "frames_24": frames_24, "fps": str(fps), "duration_ms": float(frames / fps) * 1000.0,
+            "container": container_ext}
+
+
+def dub_audio_refs(directory, audios, frames):
+    return [_save_audio(directory, f"audio-{i}", audio, frames) for i, audio in enumerate(audios)]
+
+
+def dub_output(directory, source_video, result, target):
+    from comfy_api.latest import InputImpl
+    interrupt = model_management.throw_exception_if_processing_interrupted
+    audio_path = directory / "audio.npy"
+    if not audio_path.is_file():
+        raise RuntimeError("Tela Video Dub did not produce an audio track.")
+    samples = np.load(audio_path, allow_pickle=False)
+    rate = int(result["audio_rate"])
+    video_io.remux_dub(source_video, samples, rate, target, interrupt)
+    waveform = torch.from_numpy(samples).transpose(0, 1).unsqueeze(0).contiguous()
+    return InputImpl.VideoFromFile(str(target)), {"waveform": waveform, "sample_rate": rate}
+
+
+def write_wav(path, audio):
+    """Write a ComfyUI AUDIO tuple (waveform, sample_rate) to a 32-bit float WAV file via FFmpeg."""
+    wave, rate = audio
+    pcm = wave[0].detach().to(device="cpu", dtype=torch.float32).transpose(0, 1).contiguous().numpy()
+    channels = pcm.shape[1]
+    cmd = [
+        video_io.media_tool("ffmpeg"), "-v", "error", "-nostdin", "-y",
+        "-f", "f32le", "-ar", str(int(rate)), "-ac", str(int(channels)), "-i", "pipe:0",
+        "-c:a", "pcm_f32le", str(path),
+    ]
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, creationflags=creationflags)
+    try:
+        _, stderr_bytes = proc.communicate(np.asarray(pcm, dtype="<f4").tobytes())
+        stderr = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+        if proc.returncode != 0:
+            raise RuntimeError(f"ffmpeg failed while writing audio track: {stderr or 'unknown error'}")
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
     return path
 
 
@@ -405,7 +486,7 @@ def write_control_media(directory, control_media, frames):
     height, width = int(images.shape[1]), int(images.shape[2])
     path = directory / "control.mkv"
     cmd = [
-        "ffmpeg", "-y", "-v", "error", "-nostdin",
+        video_io.media_tool("ffmpeg"), "-y", "-v", "error", "-nostdin",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(FPS),
         "-i", "-", "-c:v", "png", str(path),
     ]
@@ -669,7 +750,7 @@ def run_group(workdir, engine, settings, plan, report, *, retry, reserve, **prev
     fresh = workdir / "retry"
     fresh.mkdir()
     result = run_worker(fresh, engine, dict(settings, options=options, preview_frames=0), plan, report, **preview)
-    for name in ("clip.mp4", "audio.npy", "anchor.png", "overlap.npy", "latent.safetensors"):
+    for name in ("clip.mp4", "audio.npy", "anchor.png", "overlap.npy", "extend.mkv", "latent.safetensors"):
         target = workdir / name
         if (fresh / name).exists():
             (fresh / name).replace(target)
@@ -746,14 +827,18 @@ def run_worker(directory, runtime, job, plan, report, preview_method="auto",
                             startup_ms = round((time.monotonic() - started) * 1000)
                         captured = False
                         if phase == "step":
-                            event.update(step_location(event["index"], event["total"], plan,
-                                                       sampler=job.get("sampler", "euler")))
+                            if plan is not None:
+                                event.update(step_location(event["index"], event["total"], plan,
+                                                           sampler=job.get("sampler", "euler")))
+                            else:
+                                event.update({"step": event["index"] + 1, "steps": event["total"]})
                             bar.update_absolute(event["index"] + 1, event["total"])
                             captured = event.pop("preview", False)
                         elif phase == "upscale":
                             bar.update_absolute(event["completed"], event["total"])
                         elif phase == "sample":
-                            _verify_windows(log_path, plan)
+                            if plan is not None:
+                                _verify_windows(log_path, plan)
                             bar.update_absolute(0, max(1, event["total"]))
                         elif phase == "done":
                             done = event
@@ -791,7 +876,7 @@ def run_worker(directory, runtime, job, plan, report, preview_method="auto",
             if reason:
                 raise WorkerMemoryError(reason, last)
             raise RuntimeError(f"Tela worker exited with code {process.returncode}: {last or 'No result was returned.'}")
-        if not job.get("relayvsr"):
+        if not job.get("relayvsr") and not job.get("dub") and plan is not None:
             _verify_windows(log_path, plan, require_report=len(plan.windows) > 1)
     finally:
         if preview_pool:

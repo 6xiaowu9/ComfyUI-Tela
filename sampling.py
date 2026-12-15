@@ -17,6 +17,11 @@ MIN_WINDOW_FRAMES = 39
 HISTORY_SAMPLERS = ("res_multistep", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde", "er_sde")
 TWO_STAGE_SAMPLERS = ("res_2s",)
 SAMPLERS = ("euler", "lcm", "piflow", "res_2s", "euler_ancestral") + HISTORY_SAMPLERS
+H3_BLOCK_COUNT = 50
+GUIDANCE_MODES = ("linear", "zero-star", "apg")
+GUIDANCE_NORM_STAGES = ("post", "pre")
+REFINER_RESIDENCIES = ("auto", "host")
+CUDA_GRAPH_MODES = ("off", "auto", "on")
 
 
 def reference_megapixels(mode, height, width, target_mp):
@@ -91,6 +96,97 @@ def validate_controlnet(strength, start, end):
     if not (isinstance(start, (int, float)) and isinstance(end, (int, float))
             and math.isfinite(start) and math.isfinite(end) and 0 <= start <= end <= 1):
         raise ValueError("ControlNet start and end must satisfy 0 <= start <= end <= 1.")
+
+
+def parse_slg_blocks(value):
+    """Validate and normalize Skip-Layer Guidance block indices/ranges in [0, 49]."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or "\x00" in value:
+        raise ValueError("SLG Blocks must be a string without NUL bytes.")
+    trimmed = value.strip().lower()
+    if not trimmed or trimmed in ("off", "none"):
+        return None
+    tokens = []
+    for raw_tok in trimmed.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            raise ValueError("SLG Blocks contains an empty entry. Use e.g. '7,8,9' or '7..9'.")
+        if ".." in tok:
+            parts = tok.split("..")
+            if len(parts) != 2 or not all(re.fullmatch(r"[0-9]+", p.strip()) for p in parts):
+                raise ValueError(f"Invalid SLG block range {tok!r}. Use '<start>..<end>' in 0..{H3_BLOCK_COUNT - 1}.")
+            lo, hi = int(parts[0].strip()), int(parts[1].strip())
+            if lo > hi:
+                raise ValueError(f"SLG block range {tok!r} must satisfy start <= end.")
+            if lo < 0 or hi >= H3_BLOCK_COUNT:
+                raise ValueError(f"SLG block index in {tok!r} must be in [0, {H3_BLOCK_COUNT - 1}].")
+            tokens.append(f"{lo}" if lo == hi else f"{lo}..{hi}")
+        else:
+            if not re.fullmatch(r"[0-9]+", tok):
+                raise ValueError(f"Invalid SLG block index {tok!r}. Use integers or ranges in 0..{H3_BLOCK_COUNT - 1}.")
+            idx = int(tok)
+            if not 0 <= idx < H3_BLOCK_COUNT:
+                raise ValueError(f"SLG block index {idx} must be in [0, {H3_BLOCK_COUNT - 1}].")
+            tokens.append(str(idx))
+    return ",".join(tokens)
+
+
+def build_guidance_options(*, cfg_mode="linear", zero_star_init_zero=False,
+                           apg_eta=1.0, apg_norm_threshold=5.0, apg_momentum=0.0,
+                           tcfg=False, cfg_norm_strength=0.0, cfg_norm_stage="post",
+                           slg_blocks="", slg_scale=3.0, slg_start=0.01, slg_end=0.15, slg_rescale=0.0):
+    """Validate and format Tela 0.5.21+ --guidance and --slg options."""
+    if cfg_mode not in GUIDANCE_MODES:
+        raise ValueError(f"Choose a supported CFG guidance mode: {', '.join(GUIDANCE_MODES)}.")
+    if cfg_norm_stage not in GUIDANCE_NORM_STAGES:
+        raise ValueError(f"Choose a supported CFG norm stage: {', '.join(GUIDANCE_NORM_STAGES)}.")
+    for label, val in (("APG Eta", apg_eta), ("APG Norm Threshold", apg_norm_threshold),
+                       ("APG Momentum", apg_momentum), ("CFG Norm Strength", cfg_norm_strength),
+                       ("SLG Scale", slg_scale), ("SLG Start", slg_start),
+                       ("SLG End", slg_end), ("SLG Rescale", slg_rescale)):
+        if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val):
+            raise ValueError(f"{label} must be a finite number.")
+    if apg_norm_threshold < 0:
+        raise ValueError("APG Norm Threshold must be >= 0.")
+    if cfg_norm_strength < 0:
+        raise ValueError("CFG Norm Strength must be >= 0.")
+    if slg_scale < 0:
+        raise ValueError("SLG Scale must be >= 0.")
+    if not (0 <= slg_start <= slg_end <= 1):
+        raise ValueError("SLG Start and End must satisfy 0 <= start <= end <= 1.")
+    if not (0 <= slg_rescale <= 1):
+        raise ValueError("SLG Rescale must be in [0, 1].")
+
+    stages = []
+    if cfg_mode == "zero-star":
+        stages.append("zero-star:zero-init" if zero_star_init_zero else "zero-star")
+    elif cfg_mode == "apg":
+        stages.append(f"apg:{float(apg_eta):g}:{float(apg_norm_threshold):g}:{float(apg_momentum):g}")
+    if tcfg:
+        stages.append("tcfg")
+    if cfg_norm_strength > 0:
+        stages.append(f"norm={float(cfg_norm_strength):g}:{cfg_norm_stage}")
+    guidance_opt = ",".join(stages) if stages else None
+
+    blocks = parse_slg_blocks(slg_blocks)
+    slg_opt = None
+    if blocks is not None:
+        slg_opt = f"{blocks}:scale={float(slg_scale):g}:range={float(slg_start):g}..{float(slg_end):g}"
+        if slg_rescale > 0:
+            slg_opt += f":rescale={float(slg_rescale):g}"
+
+    return {
+        "guidance": guidance_opt,
+        "slg": slg_opt,
+        "needs_cfg": guidance_opt is not None,
+        "has_slg": slg_opt is not None,
+    }
+
+
+def extend_audio_aligned(frames):
+    """Tela 0.5.21+ locked audio+video --extend requires 39 + 51k frames (39, 90, 141, ...)."""
+    return frames >= 39 and (frames - 39) % 51 == 0
 
 
 def resolve_prompt_only_refs(value, manifest, picture_count, guide_count, *, mapping=None, pinned_tags=()):
@@ -805,6 +901,7 @@ def group_media(group, total, parts, pictures, guides, audios, audio_scopes, fir
     is_first = group.start == 0
     is_last = group.start + length == total
     anchor = not is_first and continuation == "anchor"
+    extend = not is_first and continuation == "extend"
     mode = group_audio_mode(audio_mode, audio_lock, group.start, length)
     mapping, local_pins, slots = {}, {}, []
     images, videos, tracks = [], [], []
@@ -824,7 +921,7 @@ def group_media(group, total, parts, pictures, guides, audios, audio_scopes, fir
         pin = pins.get((scope, name))
         if pin is not None:
             pos = pin - group.start
-            if not 0 <= pos < length or (anchor and pos == 0):
+            if not 0 <= pos < length or (anchor and pos == 0) or (extend and pos < group.skip):
                 raise ValueError(f"Keyframe {pin} conflicts with the group boundary or continuation anchor.")
             local_pins[(local(scope), name)] = pos
         images.append((image, name, local(scope)))

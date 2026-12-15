@@ -14,15 +14,32 @@ from fractions import Fraction
 import numpy as np
 
 if __package__:
-    from .sampling import FPS, latent_length
+    from .sampling import FPS, extend_audio_aligned, latent_length
 else:  # native_worker.py runs in a standalone Python process
-    from sampling import FPS, latent_length
+    from sampling import FPS, extend_audio_aligned, latent_length
+
+
+_TOOL_ENV = {"ffmpeg": "TELA_FFMPEG", "ffprobe": "TELA_FFPROBE"}
+
+
+def media_tool(name):
+    env_var = _TOOL_ENV.get(name)
+    override = os.environ.get(env_var, "").strip() if env_var else ""
+    if override:
+        candidate = Path(override).expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        raise RuntimeError(f"{env_var} points to '{override}', which is not an executable file.")
+    resolved = shutil.which(name)
+    if not resolved:
+        raise RuntimeError(f"Video output requires {name} on PATH (or set {env_var})." if env_var else f"Missing {name} on PATH.")
+    return resolved
 
 
 def check_tools(*, audio=False):
-    if not all(shutil.which(tool) for tool in ("ffmpeg", "ffprobe")):
-        raise RuntimeError("Video output requires ffmpeg and ffprobe on PATH.")
-    encoders = subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"], timeout=15)
+    ffmpeg = media_tool("ffmpeg")
+    media_tool("ffprobe")
+    encoders = subprocess.check_output([ffmpeg, "-hide_banner", "-encoders"], timeout=15)
     if b" libx264 " not in encoders:
         raise RuntimeError("Video output requires FFmpeg with libx264.")
     if audio and b" aac " not in encoders:
@@ -68,6 +85,38 @@ def encode_rgb(path, frames):
     encode_chunks(path, (frames,), width, height, FPS)
 
 
+def encode_extend_clip(path, frames, audio=None):
+    """Write a lossless MKV bridge clip (RGB PNG + optional 32-bit float PCM) for Tela --extend."""
+    height, width = frames.shape[1:3]
+    pcm_path = None
+    audio_args = ["-an"]
+    try:
+        if audio is not None:
+            samples, rate = audio
+            if len(samples) > 0:
+                channels = samples.shape[1] if samples.ndim == 2 else 1
+                pcm_path = path.with_suffix(".extend.pcm")
+                np.asarray(samples, dtype="<f4").tofile(pcm_path)
+                audio_args = [
+                    "-f", "f32le", "-ar", str(int(rate)), "-ac", str(int(channels)), "-i", str(pcm_path),
+                    "-map", "0:v:0", "-map", "1:a:0", "-c:a", "pcm_f32le",
+                ]
+        args = [
+            media_tool("ffmpeg"), "-v", "error", "-nostdin", "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(FPS), "-i", "pipe:0",
+            *audio_args, "-c:v", "png", str(path),
+        ]
+        with subprocess.Popen(args, stdin=subprocess.PIPE) as proc:
+            with proc.stdin:
+                for start in range(0, len(frames), 8):
+                    proc.stdin.write(memoryview(frames[start:start + 8]).cast("B"))
+            if proc.wait():
+                raise RuntimeError("FFmpeg failed while writing the extend continuation clip.")
+    finally:
+        if pcm_path is not None:
+            pcm_path.unlink(missing_ok=True)
+
+
 def encode_chunks(path, chunks, width, height, fps, audio_source=None, audio_codec=None, trim=None):
     fps = Fraction(fps)
     maxrate = f"{bitrate_kbps(width, height, fps)}k"
@@ -77,7 +126,7 @@ def encode_chunks(path, chunks, width, height, fps, audio_source=None, audio_cod
         audio += ["-i", str(audio_source), "-map", "0:v", "-map", "1:a:0", "-c:a"]
         audio += ["copy"] if audio_codec == "aac" and not trim else ["aac", "-b:a", "192k"]
     timescale = fps.numerator * max(1, 24000 // fps.numerator)
-    args = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+    args = [media_tool("ffmpeg"), "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
             "-s", f"{width}x{height}", "-r", str(fps), "-i", "pipe:0", *audio, "-c:v", "libx264",
             "-pix_fmt", "yuv420p", "-threads", "2", "-bf", "0", "-preset", "veryfast", "-crf", "17",
             "-maxrate", maxrate, "-bufsize", maxrate, "-video_track_timescale", str(timescale), str(path)]
@@ -112,7 +161,7 @@ def _run(args, interrupt):
 
 
 def verify(path, frames, interrupt, *, fps=FPS, dimensions=None):
-    info = _run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+    info = _run([media_tool("ffprobe"), "-v", "error", "-select_streams", "v:0", "-show_entries",
                  "stream=nb_frames,duration,codec_name,width,height,avg_frame_rate", "-of", "json", str(path)], interrupt)
     stream = json.loads(info)["streams"][0]
     if (stream.get("codec_name") != "h264" or int(stream.get("nb_frames", 0)) != frames
@@ -139,7 +188,7 @@ def assemble(directory, clips, target, frames, audio, interrupt):
     # Only internally generated names appear in the concat file.
     listing = directory / "segments.txt"
     listing.write_text("".join(f"file {clip.name}\n" for clip in clips), encoding="ascii")
-    args = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "concat", "-safe", "1", "-i", str(listing)]
+    args = [media_tool("ffmpeg"), "-v", "error", "-nostdin", "-y", "-f", "concat", "-safe", "1", "-i", str(listing)]
     if audio:
         pcm, rate, channels = audio
         args += ["-f", "f32le", "-ar", str(rate), "-ac", str(channels), "-i", str(pcm),
@@ -151,6 +200,29 @@ def assemble(directory, clips, target, frames, audio, interrupt):
         interrupt()
         partial.replace(target)
     finally:
+        partial.unlink(missing_ok=True)
+
+
+def remux_dub(source_video, audio_samples, rate, target, interrupt):
+    """Losslessly copy the source video bitstream and mux newly generated stereo audio."""
+    pcm = target.with_name(f"{target.stem}.dub.pcm")
+    partial = target.with_name(f"{target.stem}.partial{target.suffix}")
+    try:
+        np.asarray(audio_samples, dtype="<f4").tofile(pcm)
+        channels = audio_samples.shape[1] if audio_samples.ndim == 2 else 1
+        args = [
+            media_tool("ffmpeg"), "-v", "error", "-nostdin", "-y",
+            "-i", str(source_video),
+            "-f", "f32le", "-ar", str(int(rate)), "-ac", str(int(channels)), "-i", str(pcm),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            str(partial),
+        ]
+        _run(args, interrupt)
+        interrupt()
+        partial.replace(target)
+    finally:
+        pcm.unlink(missing_ok=True)
         partial.unlink(missing_ok=True)
 
 
@@ -200,7 +272,7 @@ def clear_incomplete(directory):
     with locked_job(directory):
         for path in directory.iterdir():
             if re.fullmatch(r"(?:clip-\d+\.(?:mp4|tmp)|sound-\d+\.(?:pcm|tmp)|anchor-\d+\.(?:png|tmp)"
-                            r"|overlap-\d+\.(?:npy|tmp)|latent-\d+\.(?:safetensors|tmp)"
+                            r"|overlap-\d+\.(?:npy|tmp)|extend-\d+\.(?:mkv|tmp)|latent-\d+\.(?:safetensors|tmp)"
                             r"|manifest\.(?:json|tmp)|segments\.txt)", path.name):
                 path.unlink()
 
@@ -272,10 +344,12 @@ def archive_render(dest, video, groups, files, entries, job, continuation, inter
 
 def render_groups(groups, job, parts, directory, target, render, interrupt, *, resume_root=None,
                   signature=None, generated_audio=False, fixed_audio=None, continuation="independent",
-                  archive_dir=None):
+                  archive_dir=None, extend_audio_lock=None):
     """Render in fresh worker directories; keep only validated artifacts between groups."""
     anchor = continuation == "anchor"
     overlap = continuation == "overlap_video"
+    extend = continuation == "extend"
+    allow_extend_audio = generated_audio if extend_audio_lock is None else bool(extend_audio_lock)
     latent_index = 2 if generated_audio else 1
     with workspace(directory, resume_root, signature) as store:
         records = []
@@ -285,8 +359,11 @@ def render_groups(groups, job, parts, directory, target, render, interrupt, *, r
                 files.append(store / f"sound-{index}.pcm")
             if archive_dir:
                 files.append(store / f"latent-{index}.safetensors")
-            if (anchor or overlap) and index + 1 < len(groups):
-                files.append(store / (f"anchor-{index}.png" if anchor else f"overlap-{index}.npy"))
+            if (anchor or overlap or extend) and index + 1 < len(groups):
+                name = (f"anchor-{index}.png" if anchor
+                        else f"overlap-{index}.npy" if overlap
+                        else f"extend-{index}.mkv")
+                files.append(store / name)
             records.append(files)
         entries = restore(store, records, groups, job["seed"], interrupt)
         resumed = len(entries)
@@ -300,12 +377,22 @@ def render_groups(groups, job, parts, directory, target, render, interrupt, *, r
             prompts = parts[group.offset:end] if len(groups) > 1 else parts
             settings = dict(job, frames=length, file_output=True, skip=group.skip,
                             seed=(job["seed"] + group.offset) % (1 << 64))
-            if (anchor or overlap) and index + 1 < len(groups):
-                settings["anchor_index" if anchor else "overlap_index"] = groups[index + 1].start - group.start
+            if (anchor or overlap or extend) and index + 1 < len(groups):
+                next_offset = groups[index + 1].start - group.start
+                if anchor:
+                    settings["anchor_index"] = next_offset
+                elif overlap:
+                    settings["overlap_index"] = next_offset
+                else:
+                    settings["extend_index"] = next_offset
+                    settings["extend_audio"] = bool(allow_extend_audio and extend_audio_aligned(groups[index + 1].skip))
             if index and anchor:
                 settings["options"] = [*job["options"], f"first-frame={records[index - 1][-1]}"]
             if index and overlap:
                 settings["overlap_file"] = str(records[index - 1][-1])
+            if index and extend:
+                lock_audio = bool(allow_extend_audio and extend_audio_aligned(group.skip))
+                settings["extend_option"] = f"extend={records[index - 1][-1]}:{group.skip}" + ("" if lock_audio else ":no-audio")
             with tempfile.TemporaryDirectory(dir=directory) as name:
                 work = Path(name)
                 result = render(index, work, settings, prompts)
@@ -329,6 +416,8 @@ def render_groups(groups, job, parts, directory, target, render, interrupt, *, r
                     sources.append(work / "anchor.png")
                 if settings.get("overlap_index") is not None:
                     sources.append(work / "overlap.npy")
+                if settings.get("extend_index") is not None:
+                    sources.append(work / "extend.mkv")
                 for src, dst in zip(sources, records[index], strict=True):
                     # The persistent cache and ComfyUI temp may be on different volumes.
                     pending = dst.with_suffix(".tmp")

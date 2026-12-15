@@ -170,9 +170,9 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
         ids = {cls.define_schema().node_id for cls in nodes}
         expected = {
             "ComfyTelaH3Sampler", "ComfyTelaWindow", "ComfyTelaAdvancedOptions",
-            "ComfyTelaLoraLoader", "ComfyTelaDialLoader", "ComfyTelaControlNet",
+            "ComfyTelaLoraLoader", "ComfyTelaDialLoader", "ComfyTelaControlNet", "ComfyTelaGuidance",
             "ComfyTelaPreview", "ComfyTelaStatus",
-            "ComfyTelaEngineManager", "ComfyTelaModelInspector", "ComfyTelaRelayVSR",
+            "ComfyTelaEngineManager", "ComfyTelaModelInspector", "ComfyTelaRelayVSR", "ComfyTelaVideoDub",
         }
         self.assertEqual(ids, expected)
 
@@ -188,7 +188,7 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             "seed", "steps",
             "first_frame", "last_frame", "reference_images", "reference_videos", "reference_audios",
             "source_audio", "sampler", "sigmas",
-            "loras", "dials", "controlnet", "advanced_options",
+            "loras", "dials", "controlnet", "guidance", "advanced_options",
         ])
         self.assertEqual(_input_default(input_map["ref_image_size"]), "auto")
         self.assertEqual(_input_default(input_map["execution_mode"]), "native")
@@ -205,7 +205,7 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
         adv_inputs = list(adv_map)
         self.assertEqual(len(adv_inputs), len(set(adv_inputs)))
         self.assertTrue(set(adv_inputs).isdisjoint(set(input_ids)))
-        self.assertEqual(set(adv_inputs), {
+        self.assertEqual(adv_inputs, [
             "native_sampler", "window_count", "reference_selection", "audio_mode", "output_mode",
             "vram_limit_gb", "ram_budget_gb", "video_vram_reserve_gb", "video_ram_reserve_gb",
             "cfg", "negative_prompt", "video_shift", "audio_shift",
@@ -213,7 +213,8 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             "keyframe_until", "prompt_only_refs",
             "use_guide_audio", "audio_lock_window",
             "resume_groups", "retry_group_oom",
-        })
+            "refiner_residency", "cuda_graph",
+        ])
         self.assertEqual(_input_default(adv_map["native_sampler"]), "euler")
         self.assertEqual(_input_default(adv_map["window_count"]), "match_inputs")
         self.assertEqual(_input_default(adv_map["reference_selection"]), "mentioned")
@@ -222,6 +223,8 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
         self.assertEqual(_input_default(adv_map["video_vram_reserve_gb"]), 0.0)
         self.assertEqual(_input_default(adv_map["video_ram_reserve_gb"]), 0.0)
         self.assertIs(_input_default(adv_map["swiglu_quant"]), False)
+        self.assertEqual(_input_default(adv_map["refiner_residency"]), "auto")
+        self.assertEqual(_input_default(adv_map["cuda_graph"]), "off")
         self.assertTrue(adv_map["negative_prompt"].kwargs.get("force_input"))
         self.assertTrue(adv_map["negative_prompt"].kwargs.get("optional"))
 
@@ -236,6 +239,9 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
         self.assertEqual(params["video_vram_reserve_gb"].default, 0.0)
         self.assertEqual(params["video_ram_reserve_gb"].default, 0.0)
         self.assertIs(params["swiglu_quant"].default, False)
+        self.assertEqual(params["refiner_residency"].default, "auto")
+        self.assertEqual(params["cuda_graph"].default, "off")
+        self.assertIsNone(params["guidance"].default)
 
     def test_advanced_options_validates_and_emits_typed_dict(self):
         defaults = self.node.TelaAdvancedOptions.execute().args[0]
@@ -254,11 +260,14 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             native_sampler="res_2s", window_count="auto", reference_selection="connected",
             audio_mode="forced", output_mode="video",
             vram_limit_gb=12.0, ram_budget_gb=32.0, cfg=2.5, negative_prompt="blurry",
-            video_shift=10.0, swiglu_quant=True, keyframe_until=0.4, audio_lock_window="0.4s-1.2s",
+            video_shift=10.0, swiglu_quant=True, refiner_residency="host", cuda_graph="auto",
+            keyframe_until=0.4, audio_lock_window="0.4s-1.2s",
         ).args[0]
         self.assertEqual(out["native_sampler"], "res_2s")
         self.assertEqual(out["negative_prompt"], "blurry")
         self.assertIs(out["swiglu_quant"], True)
+        self.assertEqual(out["refiner_residency"], "host")
+        self.assertEqual(out["cuda_graph"], "auto")
 
         for bad in (
             {"native_sampler": "unknown_sampler"},
@@ -266,6 +275,8 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             {"reference_selection": "all"},
             {"audio_mode": "mute"},
             {"output_mode": "gif"},
+            {"refiner_residency": "disk"},
+            {"cuda_graph": "force"},
             {"cfg": 0.5},
             {"video_shift": 0.0},
             {"keyframe_until": 1.5},
@@ -277,6 +288,49 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             self.node._unpack_options({"_kind": "other"}, "advanced", "Tela Advanced Options")
         with self.assertRaises(ValueError):
             self.node._unpack_options("bad", "advanced", "Tela Advanced Options")
+
+    def test_tela_guidance_and_video_dub_nodes(self):
+        g_schema = self.node.TelaGuidance.define_schema()
+        self.assertEqual(g_schema.node_id, "ComfyTelaGuidance")
+        self.assertEqual([item.id for item in g_schema.outputs], ["guidance"])
+
+        default_g = self.node.TelaGuidance.execute().args[0]
+        self.assertEqual(default_g["_kind"], "guidance")
+        self.assertIsNone(default_g["guidance"])
+        self.assertIsNone(default_g["slg"])
+        self.assertFalse(default_g["needs_cfg"])
+        self.assertFalse(default_g["has_slg"])
+
+        full_g = self.node.TelaGuidance.execute(
+            cfg_mode="zero-star", zero_star_init_zero=True, tcfg=True,
+            cfg_norm_strength=1.0, cfg_norm_stage="pre",
+            slg_blocks="7..9, 12", slg_scale=2.5, slg_start=0.1, slg_end=0.5, slg_rescale=0.2,
+        ).args[0]
+        self.assertEqual(full_g["guidance"], "zero-star:zero-init,tcfg,norm=1:pre")
+        self.assertEqual(full_g["slg"], "7..9,12:scale=2.5:range=0.1..0.5:rescale=0.2")
+        self.assertTrue(full_g["needs_cfg"])
+        self.assertTrue(full_g["has_slg"])
+
+        dub_schema = self.node.TelaVideoDub.define_schema()
+        self.assertEqual(dub_schema.node_id, "ComfyTelaVideoDub")
+        self.assertEqual([item.id for item in dub_schema.outputs], ["video", "audio", "status"])
+        with self.assertRaisesRegex(ValueError, "non-empty prompt"):
+            self.node.TelaVideoDub.execute(
+                video=object(), prompt="   ", checkpoint="a.safetensors",
+                text_encoder="b.safetensors", video_vae="c.safetensors", audio_vae="d.safetensors",
+            )
+        with self.assertRaisesRegex(ValueError, "Audio Mode = none"):
+            self.node.TelaVideoDub.execute(
+                video=object(), prompt="rain", checkpoint="a.safetensors",
+                text_encoder="b.safetensors", video_vae="c.safetensors", audio_vae="d.safetensors",
+                advanced_options={"_kind": "advanced", "audio_mode": "none"},
+            )
+        with self.assertRaisesRegex(ValueError, "CFG > 1.0"):
+            self.node.TelaVideoDub.execute(
+                video=object(), prompt="rain", checkpoint="a.safetensors",
+                text_encoder="b.safetensors", video_vae="c.safetensors", audio_vae="d.safetensors",
+                guidance=full_g,
+            )
 
     def test_status_display_outputs_json_and_fingerprint(self):
         status_schema = self.node.TelaStatusDisplay.define_schema()
