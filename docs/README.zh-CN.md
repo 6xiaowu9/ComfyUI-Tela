@@ -28,6 +28,19 @@
 
 **视频超分**　将 H3 Sampler 的 **Video** 或 **Load Video** 接到 [Tela RelayVSR](PARAMETERS.zh-CN.md#tela-relayvsr)，再接 **Save Video**。可选 ×2 或 ×4，需对应倍率的模型及 Flash VAE。也可输入单张图片。
 
+## 示例工作流
+
+可直接拖拽导入 ComfyUI 画布（并自动出现在 ComfyUI **模板浏览 → ComfyUI-Tela**）的完整工作流位于 [example_workflows/](../example_workflows/README.md)，每份工作流内均附带中英文双语使用说明 Note 卡片：
+
+- [01_t2va_basic.json](../example_workflows/01_t2va_basic.json) — 基础文生音视频（T2VA）+ 引擎管理 + 实时预览 + Render Info
+- [02_t2va_guidance_slg.json](../example_workflows/02_t2va_guidance_slg.json) — 基础模型 CFG + **Tela Guidance**（`zero-star`、`tcfg`、`norm`、`SLG`）
+- [03_fl2va_first_last_frame.json](../example_workflows/03_fl2va_first_last_frame.json) — 首尾帧生视频 / 首尾闭环（FL2VA）+ 可选 Turbo LoRA
+- [04_ref2va_multimodal_lora_dial.json](../example_workflows/04_ref2va_multimodal_lora_dial.json) — 多模态参考（Ref2VA `@{...}` 引用）+ LoRA + Dial + `Refiner Residency=host`
+- [05_controlnet_structure.json](../example_workflows/05_controlnet_structure.json) — **Tela ControlNet** 结构控制（深度 / 姿态 / Canny）
+- [06_long_video_grouped_extend.json](../example_workflows/06_long_video_grouped_extend.json) — 长视频分组渲染 + 0.5.21 原生 `extend` 音视频双向硬锁（`Overlap=39`）
+- [07_video_dub_lossless.json](../example_workflows/07_video_dub_lossless.json) — **Tela Video Dub** 无损视频配音（`-c:v copy`）
+- [08_t2va_and_relayvsr_upscale.json](../example_workflows/08_t2va_and_relayvsr_upscale.json) — 视频生成 + **Tela RelayVSR** ×2/×4 超分一条龙
+
 ## 参数
 
 填写 **Seed** 或接入外部种子，在内置 **Sampler** 下拉框选择采样器。提示词统一在 **Tela Window** 填写，采样器的 **Windows** 必接。多段窗口可以串接，也可以分别接到多个 **Windows** 端口。将采样器的 **Live Preview** 接到 **Tela Live Preview**，可边采样边看画面，也可回看已捕获的采样步。[完整参数说明](https://github.com/6xiaowu9/ComfyUI-Tela/blob/main/docs/PARAMETERS.zh-CN.md)

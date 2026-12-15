@@ -28,6 +28,19 @@ The mode label describes the conditions sent to Tela. A checkpoint can declare `
 
 **Upscaling**. Connect H3 Sampler **Video** or **Load Video** to [Tela RelayVSR](docs/PARAMETERS.md#tela-relayvsr), then **Save Video**. Use a matching model and Flash VAE for ×2 or ×4. Single images are also supported.
 
+## Example workflows
+
+Ready-to-import ComfyUI workflows (each with an embedded bilingual CN/EN guide Note node) live in [example_workflows/](example_workflows/README.md) and are auto-discovered under ComfyUI's **Browse Templates → ComfyUI-Tela**:
+
+- [01_t2va_basic.json](example_workflows/01_t2va_basic.json) — Basic T2VA + Engine Manager + Live Preview + Render Info
+- [02_t2va_guidance_slg.json](example_workflows/02_t2va_guidance_slg.json) — Base H3 CFG + **Tela Guidance** (`zero-star`, `tcfg`, `norm`, `SLG`)
+- [03_fl2va_first_last_frame.json](example_workflows/03_fl2va_first_last_frame.json) — First/Last-Frame FL2VA + optional Turbo LoRA
+- [04_ref2va_multimodal_lora_dial.json](example_workflows/04_ref2va_multimodal_lora_dial.json) — Multimodal Ref2VA (`@{...}` refs) + LoRA + Dials + `Refiner Residency=host`
+- [05_controlnet_structure.json](example_workflows/05_controlnet_structure.json) — **Tela ControlNet** (depth / pose / Canny)
+- [06_long_video_grouped_extend.json](example_workflows/06_long_video_grouped_extend.json) — Grouped long video with native `extend` video+audio lock (`Overlap=39`)
+- [07_video_dub_lossless.json](example_workflows/07_video_dub_lossless.json) — **Tela Video Dub** lossless `-c:v copy` video-to-audio dubbing
+- [08_t2va_and_relayvsr_upscale.json](example_workflows/08_t2va_and_relayvsr_upscale.json) — H3 generation + **Tela RelayVSR** ×2/×4 upscaling
+
 ## Parameters
 
 Set **Seed** or connect an external seed node. Choose a supported algorithm from the built-in **Sampler** menu. Enter prompts in **Tela Window** and connect its output to the required **Windows** input. For multiple windows, chain the nodes or use multiple **Windows** ports. Connect **Live Preview** to **Tela Live Preview** to watch the current sampling step and review captured steps. [Full parameter reference](https://github.com/6xiaowu9/ComfyUI-Tela/blob/main/docs/PARAMETERS.md)

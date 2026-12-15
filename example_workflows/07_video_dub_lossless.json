@@ -1,0 +1,442 @@
+{
+  "id": "00000000-0000-0000-0000-000000000000",
+  "revision": 0,
+  "last_node_id": 8,
+  "last_link_id": 6,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "Note",
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        460,
+        440
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "07 · Guide / 使用说明",
+      "properties": {},
+      "widgets_values": [
+        "【07 · 无损视频配音（Tela Video Dub · 0.5.21+）】\n1. 100% 无损保留原画面：锁死视频潜变量、跳过 Video VAE 解码，仅生成同步音轨并以 ffmpeg -c:v copy 无损重封装。\n2. 音色参考（可选）：连接 Reference Audio 并在 Prompt 写 <Audio 1>（需 Ref2VA 权重）。\n3. 局部保人声（可选）：连接 Partial Lock Audio（或留空以锁定原视频自带音轨）并在 Advanced Options 填 Audio Lock Window（如 0.4s-2.8s）。\n\n---\n[07 · Lossless Video-to-Audio Dubbing (Tela Video Dub · 0.5.21+)]\n1. Lossless video: Locks 100% of video latents, skips Video VAE decode, synthesizes synchronized audio, and remuxes via -c:v copy (.mp4/.mkv).\n2. Voice reference (optional): Connect Reference Audio and cite <Audio 1> in Prompt (use a Ref2VA checkpoint).\n3. Partial dialogue lock (optional): Connect Partial Lock Audio (or leave unlinked to lock the source clip's audio) and set Audio Lock Window (e.g. 0.4s-2.8s) in Advanced Options."
+      ],
+      "color": "#233",
+      "bgcolor": "#2a3441"
+    },
+    {
+      "id": 2,
+      "type": "LoadVideo",
+      "pos": [
+        40,
+        520
+      ],
+      "size": [
+        340,
+        220
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            1
+          ]
+        }
+      ],
+      "title": "Source Video / 待配音视频",
+      "properties": {
+        "Node name for S&R": "LoadVideo"
+      },
+      "widgets_values": [
+        "silent_clip.mp4"
+      ]
+    },
+    {
+      "id": 3,
+      "type": "LoadAudio",
+      "pos": [
+        40,
+        780
+      ],
+      "size": [
+        340,
+        150
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "links": [
+            2
+          ]
+        }
+      ],
+      "title": "Reference Audio / 可选音色",
+      "properties": {
+        "Node name for S&R": "LoadAudio"
+      },
+      "widgets_values": [
+        "voice_ref.wav",
+        ""
+      ]
+    },
+    {
+      "id": 4,
+      "type": "ComfyTelaAdvancedOptions",
+      "pos": [
+        440,
+        520
+      ],
+      "size": [
+        360,
+        540
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "negative_prompt",
+          "type": "STRING",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "advanced_options",
+          "type": "TELA_ADVANCED_OPTIONS",
+          "links": [
+            3
+          ]
+        }
+      ],
+      "title": "Tela Advanced Options",
+      "properties": {
+        "Node name for S&R": "ComfyTelaAdvancedOptions"
+      },
+      "widgets_values": [
+        "euler",
+        "match_inputs",
+        "mentioned",
+        "generate",
+        "auto",
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        12.0,
+        3.0,
+        false,
+        true,
+        "(none)",
+        0.0,
+        "",
+        false,
+        "",
+        false,
+        true,
+        "auto",
+        "off"
+      ]
+    },
+    {
+      "id": 5,
+      "type": "ComfyTelaVideoDub",
+      "pos": [
+        860,
+        120
+      ],
+      "size": [
+        440,
+        520
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 1
+        },
+        {
+          "name": "reference_audios.ref_audio_0",
+          "type": "AUDIO",
+          "link": 2
+        },
+        {
+          "name": "lock_audio",
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER,STRING",
+          "link": null
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": null
+        },
+        {
+          "name": "loras",
+          "type": "TELA_LORAS",
+          "link": null
+        },
+        {
+          "name": "dials",
+          "type": "TELA_DIALS",
+          "link": null
+        },
+        {
+          "name": "guidance",
+          "type": "TELA_GUIDANCE",
+          "link": null
+        },
+        {
+          "name": "advanced_options",
+          "type": "TELA_ADVANCED_OPTIONS",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "links": [
+            4
+          ]
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "links": [
+            5
+          ]
+        },
+        {
+          "name": "status",
+          "type": "TELA_STATUS",
+          "links": [
+            6
+          ]
+        }
+      ],
+      "title": "Tela Video Dub",
+      "properties": {
+        "Node name for S&R": "ComfyTelaVideoDub"
+      },
+      "widgets_values": [
+        "Steady rain falling on cobblestones, distant city traffic hum, soft leather footsteps walking steadily, and a warm spoken voice matching <Audio 1>.",
+        "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "minimax_h3_video_vae_int8_convrot.safetensors",
+        "minimax_h3_audio_vae_fp32.safetensors",
+        "auto",
+        "tela",
+        42,
+        "fixed",
+        25
+      ]
+    },
+    {
+      "id": 6,
+      "type": "SaveVideo",
+      "pos": [
+        1370,
+        120
+      ],
+      "size": [
+        320,
+        140
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 4
+        }
+      ],
+      "outputs": [],
+      "title": "Save Video",
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/Tela-Dubbed",
+        "mp4",
+        "auto"
+      ]
+    },
+    {
+      "id": 7,
+      "type": "SaveAudio",
+      "pos": [
+        1370,
+        300
+      ],
+      "size": [
+        320,
+        120
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 5
+        }
+      ],
+      "outputs": [],
+      "title": "Save Audio",
+      "properties": {
+        "Node name for S&R": "SaveAudio"
+      },
+      "widgets_values": [
+        "audio/Tela-Dubbed"
+      ]
+    },
+    {
+      "id": 8,
+      "type": "ComfyTelaStatus",
+      "pos": [
+        1370,
+        460
+      ],
+      "size": [
+        340,
+        180
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "status",
+          "type": "TELA_STATUS",
+          "link": 6
+        }
+      ],
+      "outputs": [
+        {
+          "name": "json",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "title": "Tela Render Info",
+      "properties": {
+        "Node name for S&R": "ComfyTelaStatus"
+      }
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      5,
+      0,
+      "VIDEO"
+    ],
+    [
+      2,
+      3,
+      0,
+      5,
+      1,
+      "AUDIO"
+    ],
+    [
+      3,
+      4,
+      0,
+      5,
+      8,
+      "TELA_ADVANCED_OPTIONS"
+    ],
+    [
+      4,
+      5,
+      0,
+      6,
+      0,
+      "VIDEO"
+    ],
+    [
+      5,
+      5,
+      1,
+      7,
+      0,
+      "AUDIO"
+    ],
+    [
+      6,
+      5,
+      2,
+      8,
+      0,
+      "TELA_STATUS"
+    ]
+  ],
+  "groups": [
+    {
+      "id": 1,
+      "title": "Source Media & Options / 输入素材与高级项",
+      "bounding": [
+        20,
+        480,
+        800,
+        600
+      ],
+      "color": "#3f789e",
+      "font_size": 24,
+      "flags": {}
+    },
+    {
+      "id": 2,
+      "title": "Lossless Dub & Output / 无损配音与输出",
+      "bounding": [
+        840,
+        80,
+        890,
+        580
+      ],
+      "color": "#2f6f4e",
+      "font_size": 24,
+      "flags": {}
+    }
+  ],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.85,
+      "offset": [
+        60,
+        40
+      ]
+    }
+  },
+  "version": 0.4
+}

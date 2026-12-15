@@ -1,0 +1,425 @@
+{
+  "id": "00000000-0000-0000-0000-000000000000",
+  "revision": 0,
+  "last_node_id": 6,
+  "last_link_id": 4,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "Note",
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        460,
+        440
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "08 · Guide / 使用说明",
+      "properties": {},
+      "widgets_values": [
+        "【08 · 视频生成 + RelayVSR ×2/×4 超分一条龙】\n1. 流程：先以 960×544 生成原生音视频，再直连 Tela RelayVSR 超分至 1920×1088（×2）或 3840×2176（×4）并保留音轨。\n2. 模型：将 relayvsr_x2_lightx2v_int8_convrot.safetensors 放 models/upscale_models/，relayvsr_flash_vae_x2_fp32.safetensors 放 models/vae/（×4 换 x4），保持 auto 自动匹配。\n3. 提示：单独超分本地视频只需将 source 改接 LoadVideo；内存偏紧可将 Chunk Frames 调低至 31 或 16。\n\n---\n[08 · H3 Generation + RelayVSR x2/x4 Upscaling Pipeline]\n1. Pipeline: Generates 960x544 video+audio, then streams directly to Tela RelayVSR for 1920x1088 (x2) or 3840x2176 (x4) keeping audio.\n2. Models: Put relayvsr_x2_lightx2v_int8_convrot.safetensors in models/upscale_models/ and relayvsr_flash_vae_x2_fp32.safetensors in models/vae/ (swap x2->x4 for x4); auto resolves standard names.\n3. Tips: Wire LoadVideo directly to source for standalone upscaling; lower Chunk Frames to 31 or 16 if host RAM is tight."
+      ],
+      "color": "#233",
+      "bgcolor": "#2a3441"
+    },
+    {
+      "id": 2,
+      "type": "ComfyTelaWindow",
+      "pos": [
+        40,
+        520
+      ],
+      "size": [
+        460,
+        290
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "previous",
+          "type": "TELA_WINDOWS",
+          "link": null
+        },
+        {
+          "name": "reference_images.ref_image_0",
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "reference_videos.ref_video_0",
+          "type": "VIDEO,IMAGE",
+          "link": null
+        },
+        {
+          "name": "reference_audios.ref_audio_0",
+          "type": "AUDIO",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "windows",
+          "type": "TELA_WINDOWS",
+          "links": [
+            1
+          ]
+        }
+      ],
+      "title": "Tela Window",
+      "properties": {
+        "Node name for S&R": "ComfyTelaWindow"
+      },
+      "widgets_values": [
+        "Close-up cinematic shot of crystal-clear ocean waves curling over sunlit turquoise water, fine sea spray catching the sunlight, rich rolling surf sound.",
+        90,
+        22,
+        "inherit",
+        false,
+        ""
+      ]
+    },
+    {
+      "id": 3,
+      "type": "ComfyTelaH3Sampler",
+      "pos": [
+        540,
+        100
+      ],
+      "size": [
+        420,
+        560
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "windows.window_0",
+          "type": "TELA_WINDOWS",
+          "link": 1
+        },
+        {
+          "name": "first_frame",
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "last_frame",
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "reference_images.ref_image_0",
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "reference_videos.ref_video_0",
+          "type": "VIDEO,IMAGE",
+          "link": null
+        },
+        {
+          "name": "reference_audios.ref_audio_0",
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "name": "source_audio",
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER,STRING",
+          "link": null
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": null
+        },
+        {
+          "name": "loras",
+          "type": "TELA_LORAS",
+          "link": null
+        },
+        {
+          "name": "dials",
+          "type": "TELA_DIALS",
+          "link": null
+        },
+        {
+          "name": "controlnet",
+          "type": "TELA_CONTROLNET",
+          "link": null
+        },
+        {
+          "name": "guidance",
+          "type": "TELA_GUIDANCE",
+          "link": null
+        },
+        {
+          "name": "advanced_options",
+          "type": "TELA_ADVANCED_OPTIONS",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video_latent",
+          "type": "LATENT",
+          "links": []
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "links": []
+        },
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": []
+        },
+        {
+          "name": "preview",
+          "type": "TELA_LIVE_PREVIEW",
+          "links": []
+        },
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "links": [
+            2
+          ]
+        },
+        {
+          "name": "status",
+          "type": "TELA_STATUS",
+          "links": [
+            4
+          ]
+        }
+      ],
+      "title": "Tela H3 Sampler",
+      "properties": {
+        "Node name for S&R": "ComfyTelaH3Sampler"
+      },
+      "widgets_values": [
+        "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "minimax_h3_video_vae_int8_convrot.safetensors",
+        "minimax_h3_audio_vae_fp32.safetensors",
+        960,
+        544,
+        "auto",
+        "tela",
+        "auto",
+        "native",
+        6,
+        "overlap_video",
+        false,
+        false,
+        42,
+        "fixed",
+        25
+      ]
+    },
+    {
+      "id": 4,
+      "type": "ComfyTelaRelayVSR",
+      "pos": [
+        1030,
+        100
+      ],
+      "size": [
+        360,
+        340
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "source",
+          "type": "VIDEO,IMAGE",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "links": [
+            3
+          ]
+        },
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "links": []
+        }
+      ],
+      "title": "Tela RelayVSR",
+      "properties": {
+        "Node name for S&R": "ComfyTelaRelayVSR"
+      },
+      "widgets_values": [
+        "x2",
+        "auto",
+        "auto",
+        1.0,
+        15,
+        42,
+        "auto",
+        61,
+        0.0
+      ]
+    },
+    {
+      "id": 5,
+      "type": "SaveVideo",
+      "pos": [
+        1460,
+        100
+      ],
+      "size": [
+        320,
+        140
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 3
+        }
+      ],
+      "outputs": [],
+      "title": "Save Video",
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/Tela-RelayVSR-x2",
+        "mp4",
+        "auto"
+      ]
+    },
+    {
+      "id": 6,
+      "type": "ComfyTelaStatus",
+      "pos": [
+        1030,
+        480
+      ],
+      "size": [
+        360,
+        180
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "status",
+          "type": "TELA_STATUS",
+          "link": 4
+        }
+      ],
+      "outputs": [
+        {
+          "name": "json",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "title": "Tela Render Info",
+      "properties": {
+        "Node name for S&R": "ComfyTelaStatus"
+      }
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      3,
+      0,
+      "TELA_WINDOWS"
+    ],
+    [
+      2,
+      3,
+      4,
+      4,
+      0,
+      "VIDEO,IMAGE"
+    ],
+    [
+      3,
+      4,
+      0,
+      5,
+      0,
+      "VIDEO"
+    ],
+    [
+      4,
+      3,
+      5,
+      6,
+      0,
+      "TELA_STATUS"
+    ]
+  ],
+  "groups": [
+    {
+      "id": 1,
+      "title": "H3 Base Generation (960x544) / 基础生成",
+      "bounding": [
+        20,
+        480,
+        960,
+        350
+      ],
+      "color": "#3f789e",
+      "font_size": 24,
+      "flags": {}
+    },
+    {
+      "id": 2,
+      "title": "RelayVSR Upscale & Export (1920x1088) / 超分与导出",
+      "bounding": [
+        1010,
+        60,
+        790,
+        620
+      ],
+      "color": "#6b4c8a",
+      "font_size": 24,
+      "flags": {}
+    }
+  ],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.85,
+      "offset": [
+        60,
+        40
+      ]
+    }
+  },
+  "version": 0.4
+}
