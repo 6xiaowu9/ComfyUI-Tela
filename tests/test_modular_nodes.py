@@ -168,7 +168,7 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
         ids = {cls.define_schema().node_id for cls in nodes}
         expected = {
             "ComfyTelaH3Sampler", "ComfyTelaWindow", "ComfyTelaAdvancedOptions",
-            "ComfyTelaLoraLoader", "ComfyTelaDialLoader", "ComfyTelaControlNet", "ComfyTelaGuidance",
+            "ComfyTelaLoraLoader", "ComfyTelaDialLoader", "ComfyTelaControlNet", "ComfyTelaGuidance", "ComfyTelaSpectralTracing",
             "ComfyTelaPreview", "ComfyTelaStatus",
             "ComfyTelaEngineManager", "ComfyTelaModelInspector", "ComfyTelaRelayVSR", "ComfyTelaVideoDub",
         }
@@ -220,7 +220,7 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             "seed", "steps",
             "first_frame", "last_frame", "reference_images", "reference_videos", "reference_audios",
             "source_audio", "sampler", "sigmas",
-            "loras", "dials", "controlnet", "guidance", "advanced_options",
+            "loras", "dials", "controlnet", "guidance", "advanced_options", "spectral",
         ])
         self.assertEqual(_input_default(input_map["ref_image_size"]), "auto")
         self.assertEqual(_input_default(input_map["execution_mode"]), "native")
@@ -320,6 +320,79 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             self.node._unpack_options({"_kind": "other"}, "advanced", "Tela Advanced Options")
         with self.assertRaises(ValueError):
             self.node._unpack_options("bad", "advanced", "Tela Advanced Options")
+
+    def test_spectral_options_and_default_window_path(self):
+        n = self.node
+        config = n.TelaSpectralTracing.execute
+        plan = types.SimpleNamespace(windows=[(0, 90)], window_frames=90, overlap=22, blend="pin")
+        options = n.sampling.render_window_options
+        for opt in (None, config(mode="off").args[0]["option"]):
+            self.assertEqual(options(plan, opt), ["window-frames=90", "window-overlap=22", "window-blend=pin"])
+        self.assertEqual(options(plan, config().args[0]["option"]), ["spectral=on:0.01:0"])
+        self.assertEqual(config(delta=0.02, min_scale=0.6).args[0]["option"], "on:0.02:0.6")
+        for schedule in ("0.65@0,1.0@2", "30x52@0,46x80@2"):
+            self.assertEqual(config("fixed", schedule=schedule).args[0]["option"], "fixed:" + schedule)
+        for schedule in ("", "0.65@1", "1@0,1@0", "31x52@0", "0@0", "2@0", "1@0,0.5@1", "30x52@0,28x54@1"):
+            with self.assertRaises(ValueError):
+                config("fixed", schedule=schedule)
+        for delta, minimum in [(0, 0), (1, 0), (0.1, -1), (0.1, 1.1)]:
+            with self.assertRaises(ValueError):
+                config("on", delta, minimum)
+        plan.windows.append((68, 158))
+        with self.assertRaisesRegex(ValueError, "one native window"):
+            options(plan, "on")
+
+    def test_spectral_worker_arguments_and_legacy_fallback(self):
+        n = self.node
+        engine = types.SimpleNamespace(version="0.5.23", root=ROOT, library="libtela")
+        resources = dict(version=engine.version, vram_mib=24000, ram_mib=64000, has_image_tools=True)
+        hidden = types.SimpleNamespace(unique_id="1", dynprompt=None)
+        config = n.TelaSpectralTracing.execute().args[0]
+        windows = [("test", 90, 22, "inherit", "inherit", [], [], "2", [], "")]
+
+        def render(spectral=None):
+            return n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25,
+                                           attention="spark", spectral=spectral).args[-1]
+
+        with (patch.object(n.TelaH3Sampler, "hidden", hidden, create=True),
+              patch.object(n, "model_management", InterruptProcessingException=InterruptedError),
+              patch.object(n.system_memory, "virtual_memory_available", return_value=64000 << 20, create=True),
+              patch.object(n.folder_paths, "get_temp_directory", return_value=ROOT, create=True),
+              patch.object(n.backend, "model_path", return_value=Path(__file__)),
+              patch.object(n.headers, "inspect", return_value=dict(capability=None, blocked=0, repairable=0)),
+              patch.object(n.backend, "cuda_device", return_value=0),
+              patch.object(n.runtime, "ensure", return_value=(engine, resources)),
+              patch.object(n.backend, "run_worker", return_value={"phase": "done"}) as worker,
+              patch.object(n.backend, "outputs", return_value=(None, None, None))):
+            self.assertEqual(render(config)["spectral"], "on:0.01:0")
+            job = worker.call_args.args[2]
+            self.assertEqual(job["frames"], 90)
+            self.assertIn("spectral=on:0.01:0", job["options"])
+            self.assertIn("spark=on", job["options"])
+            self.assertFalse(any(opt.startswith("window-") for opt in job["options"]))
+            engine.version = resources["version"] = "0.5.22"
+            with self.assertRaisesRegex(ValueError, "0.5.23"):
+                render(config)
+            self.assertIsNone(render()["spectral"])
+            options = worker.call_args.args[2]["options"]
+            self.assertIn("window-frames=90", options)
+            self.assertFalse(any(opt.startswith("spectral=") for opt in options))
+
+    def test_spectral_conflicts_before_model_access(self):
+        n = self.node
+        sampler = n.TelaH3Sampler
+        hidden = types.SimpleNamespace(unique_id="1", dynprompt=None)
+        with patch.object(sampler, "hidden", hidden, create=True), patch.object(n.backend, "model_path") as model:
+            for windows, kwargs in [
+                ([("a",), ("b",)], {}), ({"window_0": [("a",)], "window_1": [("b",)]}, {}),
+                ([("a || b",)], {}), ([("a",)], {"execution_mode": "grouped"}),
+                ([("a",)], {"controlnet": {}}), ([("a",)], {"keyframe_until": 0.5}),
+                ([("a",)], {"guidance": {"slg": "7..9"}}), ([("a",)], {"native_sampler": "res_2s"}),
+            ]:
+                with self.subTest(kwargs=kwargs, windows=windows), self.assertRaisesRegex(ValueError, "Spectral"):
+                    sampler.execute("", "", "", "", 960, 544, windows, 42, 25,
+                                    spectral=n.TelaSpectralTracing.execute().args[0], **kwargs)
+            model.assert_not_called()
 
     def test_tela_guidance_and_video_dub_nodes(self):
         g_schema = self.node.TelaGuidance.define_schema()

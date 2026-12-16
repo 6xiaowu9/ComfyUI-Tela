@@ -198,6 +198,14 @@
 
 用于配置 MiniMax-H3 Fun ControlNet（v1/v2，需 Tela 0.5.20+）并连接到采样器的 **ControlNet** 输入。从 `models/model_patches` 或 `models/controlnet` 选择裁剪版（`*_pruned_*`）ControlNet 模型，接入深度、姿态或 Canny 图像/视频到 **Control Media**，并设置 **Strength**、**Start** 与 **End**（满足 `0 <= start <= end <= 1`）。需要单窗采样、裁剪版 INT8/BF16 DiT 权重（未裁剪 Comfy-Org 权重不可配 ControlNet）以及 `ffmpeg`/`ffprobe`（支持 `TELA_FFMPEG` / `TELA_FFPROBE`）。
 
+## Tela Spectral Tracing
+
+将 **Tela Spectral Tracing** 接到 H3 Sampler 的同名输入即可开启自动频域加速（Tela 0.5.23+）。仅支持 `native` 单窗口，可叠加 Spark。多窗口长视频请断开该节点或设为 `off`，采样器将使用引擎默认值。
+
+`on` 根据噪声阈值 Delta（默认 0.01，必须大于 0 且小于 1）自动调整分辨率。Min Scale 为 0 时自动选择，手动值为 (0, 1]。`fixed` 使用 Schedule，例如 `0.65@0,1.0@2` 或潜空间高×宽 `30x52@0,46x80@2`。步号从 0 开始，必须小于实际步数，尺寸只能增大或保持不变。
+
+只用一个提示词，避免 `||` 分段。多窗口或 grouped 模式会在采样器插口提示，执行前再次检查。关闭 ControlNet、Guidance 引导阶段和 SLG，并将 Keyframe Until 设为 0。支持 euler、lcm、piflow、res_multistep 和 dpmpp_2m。Render Info 的 `spectral` 记录实际传参，未传时为 null。
+
 ## Tela Guidance
 
 用于配置可组合 CFG 引导（`--guidance`）与跳层引导（`--slg`，需 Tela 0.5.21+），连接至 `Tela H3 Sampler` 或 `Tela Video Dub` 的 **Guidance** 输入（仅支持单窗，不可与 `grouped` 模式同用）。

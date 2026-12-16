@@ -837,6 +837,27 @@ function hookSigmaChain(node, inputIndex, listener, registry, visited = new Set(
     }
 }
 
+function syncSpectralLabel(node, sync, registry) {
+    const index = node.inputs?.findIndex(input => input.name === "spectral") ?? -1;
+    if (index < 0) return;
+    const socket = node.inputs[index];
+    const watch = hop => ensureSigmaUpstreamHooks(hop, sync, registry);
+    const source = resolveInputLink(node, index, watch)?.node;
+    const value = (owner, name) => owner?.widgets?.find(widget => widget.name === name)?.value;
+    socket.label = "Spectral Tracing";
+    if (!source || value(source, "mode") === "off") return;
+    const windows = node.inputs.flatMap((input, i) =>
+        input.link != null && /^(?:windows|(?:windows\.)?windows?_\d+)$/.test(input.name) ? [i] : []);
+    const first = windows.length ? resolveInputLink(node, windows[0], watch)?.node : null;
+    const chained = first?.inputs?.some(input => input.name === "previous" && input.link != null);
+    const parts = String(value(first, "prompt") ?? "").split("||").filter(part => part.trim());
+    if (windows.length > 1 || chained || parts.length > 1 || value(node, "execution_mode") === "grouped") {
+        socket.label = "⚠ Spectral · 仅限单窗口 / Single window only";
+    } else if (node.inputs.some(input => input.name === "controlnet" && input.link != null)) {
+        socket.label = "⚠ Spectral · 不兼容 / No ControlNet";
+    }
+}
+
 function bindSigmaWidgets(node, state) {
     const listenerSets = new Set();
     let baseLabelCaptured = false;
@@ -904,6 +925,7 @@ function bindSigmaWidgets(node, state) {
     };
     const sync = () => {
         clearHooks();
+        syncSpectralLabel(node, sync, listenerSets);
         const target = findSigmaLink();
         const linked = target !== null;
         const stepsWidget = node.widgets?.find(widget => widget.name === "steps");
@@ -939,6 +961,15 @@ function bindSigmaWidgets(node, state) {
     };
     state.setSteps = setStepsValue;
     state.syncSigmas = sync;
+    const executionMode = node.widgets?.find(widget => widget.name === "execution_mode");
+    if (executionMode) {
+        const previous = executionMode.callback;
+        executionMode.callback = function () {
+            const result = previous?.apply(this, arguments);
+            sync();
+            return result;
+        };
+    }
     const previousChange = node.onConnectionsChange;
     node.onConnectionsChange = function () {
         const result = previousChange?.apply(this, arguments);
@@ -1110,6 +1141,7 @@ function formatModeBadge(info) {
     if (!info?.mode) return "";
     const extras = [];
     if (info.controlnet) extras.push("ControlNet");
+    if (info.spectral) extras.push("Spectral");
     if (info.guidance) extras.push("Guidance");
     if (info.slg) extras.push("SLG");
     const parts = [info.mode + (extras.length ? ` + ${extras.join(" + ")}` : "")];

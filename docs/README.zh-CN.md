@@ -2,7 +2,9 @@
 
 [English](https://github.com/6xiaowu9/ComfyUI-Tela/blob/main/README.md)
 
-`Tela H3 Sampler` 使用官方 Tela 引擎生成 MiniMax H3 视频与音频，默认引擎为 **Tela 0.5.22**。已安装的 Tela 稳定版本如果在 `>=0.5.5, <0.6.0` 范围内，并通过 ABI 5 和数据结构校验，也可使用（同时兼容 `0.5.20+` 的 `libtela`/`tela_*` 与 `0.5.5–0.5.19` 的 `libh3`/`h3_*`）。`0.5.21+` 还支持直接加载未裁剪的 Comfy-Org H3 权重（加载期自动投影 AdaLN，ControlNet 仍需裁剪版权重）。采样器依赖近期支持 MiniMax H3 和 V3 自定义节点的 ComfyUI，运行平台为带 NVIDIA CUDA 的 Windows x64 或 Linux x86_64（`0.5.20+` 起支持 Turing `sm_75` 及以上架构）。
+`Tela H3 Sampler` 使用官方 Tela 引擎生成 MiniMax H3 视频与音频，默认引擎为 **Tela 0.5.23**。已安装的 Tela 稳定版本如果在 `>=0.5.5, <0.6.0` 范围内，并通过 ABI 5 和数据结构校验，也可使用（同时兼容 `0.5.20+` 的 `libtela`/`tela_*` 与 `0.5.5–0.5.19` 的 `libh3`/`h3_*`）。`0.5.21+` 还支持直接加载未裁剪的 Comfy-Org H3 权重（加载期自动投影 AdaLN，ControlNet 仍需裁剪版权重）。采样器依赖近期支持 MiniMax H3 和 V3 自定义节点的 ComfyUI，运行平台为带 NVIDIA CUDA 的 Windows x64 或 Linux x86_64（`0.5.20+` 起支持 Turing `sm_75` 及以上架构）。
+
+将 **Tela Spectral Tracing** 接到 H3 Sampler 的同名输入即可开启自动频域加速（Tela 0.5.23+）。仅支持 `native` 单窗口，可叠加 Spark。多窗口长视频请断开该节点或设为 `off`，采样器将使用引擎默认值。
 
 ## 安装与接线
 
@@ -44,6 +46,7 @@
 - [06_long_video_grouped_extend.json](../example_workflows/06_long_video_grouped_extend.json) — 长视频分组渲染 + 0.5.21 原生 `extend` 音视频双向硬锁（`Overlap=39`）
 - [07_video_dub_lossless.json](../example_workflows/07_video_dub_lossless.json) — **Tela Video Dub** 无损视频配音（`-c:v copy`）
 - [08_t2va_and_relayvsr_upscale.json](../example_workflows/08_t2va_and_relayvsr_upscale.json) — 视频生成 + **Tela RelayVSR** ×2/×4 超分一条龙
+- [09_spectral_spark.json](../example_workflows/09_spectral_spark.json) — **Tela Spectral Tracing** + Spark (0.5.23+)
 
 ## 参数
 

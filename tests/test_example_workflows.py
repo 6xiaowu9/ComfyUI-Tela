@@ -159,7 +159,7 @@ class ExampleWorkflowTests(unittest.TestCase):
                         kwargs[wid] = val
 
                     # Execute pure-config nodes directly to guarantee runtime validation passes!
-                    if ntype in ("ComfyTelaAdvancedOptions", "ComfyTelaGuidance", "ComfyTelaLoraLoader", "ComfyTelaDialLoader"):
+                    if ntype in ("ComfyTelaAdvancedOptions", "ComfyTelaGuidance", "ComfyTelaSpectralTracing", "ComfyTelaLoraLoader", "ComfyTelaDialLoader"):
                         cls.execute(**kwargs)
 
 

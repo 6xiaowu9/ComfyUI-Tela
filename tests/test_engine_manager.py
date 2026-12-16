@@ -170,6 +170,7 @@ class EngineManagerTests(unittest.TestCase):
     def test_cuda_info_detection_warnings_and_override(self):
         from subprocess import CompletedProcess
         cases = [
+            ("| NVIDIA-SMI 620.10  Driver Version: 620.10  CUDA UMD Version: 13.4 |\n", None, "cu134", "nvidia-smi", ""),
             ("| NVIDIA-SMI 580.12  Driver Version: 580.12  CUDA Version: 13.4 |\n", None, "cu134", "nvidia-smi", ""),
             ("| NVIDIA-SMI 575.00  Driver Version: 575.00  CUDA Version: 13.1 |\n", None, "cu134", "nvidia-smi", "< 13.4"),
             ("| NVIDIA-SMI 570.12  Driver Version: 570.12  CUDA Version: 12.8 |\n", None, "cu128", "nvidia-smi", ""),
@@ -378,11 +379,11 @@ class EngineManagerTests(unittest.TestCase):
             self.assertIn(asset_134, fetch.call_args.args[0].full_url)
             self.assertEqual(runtime.installed_variants().get(version), "cu134")
 
-    def test_0522_checksums_and_doctor_kernel_image_probe(self):
-        self.assertEqual(runtime.VERSION, "0.5.22")
+    def test_0523_checksums_and_doctor_kernel_image_probe(self):
+        self.assertEqual(runtime.VERSION, "0.5.23")
         self.assertIn("0.5.20", runtime._PINNED)
         self.assertIn("0.5.21", runtime._PINNED)
-        for ver in ("0.5.20", "0.5.21", "0.5.22"):
+        for ver in ("0.5.20", "0.5.21", "0.5.22", "0.5.23"):
             self.assertEqual(len(runtime._PINNED[ver]), 4)
 
         fake_engine = runtime.Runtime(self.root / "tela.exe", self.root / "tela.dll", self.root, "0.5.21")

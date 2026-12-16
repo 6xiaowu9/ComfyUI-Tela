@@ -2,7 +2,9 @@
 
 [简体中文](https://github.com/6xiaowu9/ComfyUI-Tela/blob/main/docs/README.zh-CN.md)
 
-`Tela H3 Sampler` generates MiniMax H3 video and audio using the official Tela engine. The default engine is **Tela 0.5.22**. Existing installations of stable Tela versions `>=0.5.5, <0.6.0` can also be used if they pass the ABI 5 and data structure checks (both `libtela`/`tela_*` on `0.5.20+` and legacy `libh3`/`h3_*` on `0.5.5–0.5.19` are supported). Unpruned Comfy-Org H3 checkpoints also load directly on `0.5.21+` via load-time AdaLN projection (ControlNet still requires pruned checkpoints). The sampler requires a recent version of ComfyUI with MiniMax H3 and V3 custom node support. The engine runs on Windows x64 or Linux x86_64 with NVIDIA CUDA (including Turing `sm_75`+ on `0.5.20+`).
+`Tela H3 Sampler` generates MiniMax H3 video and audio using the official Tela engine. The default engine is **Tela 0.5.23**. Existing installations of stable Tela versions `>=0.5.5, <0.6.0` can also be used if they pass the ABI 5 and data structure checks (both `libtela`/`tela_*` on `0.5.20+` and legacy `libh3`/`h3_*` on `0.5.5–0.5.19` are supported). Unpruned Comfy-Org H3 checkpoints also load directly on `0.5.21+` via load-time AdaLN projection (ControlNet still requires pruned checkpoints). The sampler requires a recent version of ComfyUI with MiniMax H3 and V3 custom node support. The engine runs on Windows x64 or Linux x86_64 with NVIDIA CUDA (including Turing `sm_75`+ on `0.5.20+`).
+
+Connect **Tela Spectral Tracing** to the matching H3 Sampler input to enable automatic coarse-to-fine diffusion (Tela 0.5.23+). Use one native window, optionally with Spark. For long videos disconnect it or select `off` to use engine defaults.
 
 ## Installation and wiring
 
@@ -44,6 +46,7 @@ Ready-to-import ComfyUI workflows (each with an embedded bilingual CN/EN guide N
 - [06_long_video_grouped_extend.json](example_workflows/06_long_video_grouped_extend.json) — Grouped long video with native `extend` video+audio lock (`Overlap=39`)
 - [07_video_dub_lossless.json](example_workflows/07_video_dub_lossless.json) — **Tela Video Dub** lossless `-c:v copy` video-to-audio dubbing
 - [08_t2va_and_relayvsr_upscale.json](example_workflows/08_t2va_and_relayvsr_upscale.json) — H3 generation + **Tela RelayVSR** ×2/×4 upscaling
+- [09_spectral_spark.json](example_workflows/09_spectral_spark.json) — **Tela Spectral Tracing** + Spark (0.5.23+)
 
 ## Parameters
 

@@ -4,9 +4,9 @@ Drag and drop any `.json` file below onto the ComfyUI canvas, or open **Browse T
 
 直接将下方任意 `.json` 文件拖入 ComfyUI 画布，或在 ComfyUI 内打开 **模板浏览 → ComfyUI-Tela** 即可一键加载。每份工作流均内置 **中英文双语 Note 说明卡片**，标明了所需模型、关键参数与调优建议。
 
-Workflows 01–05 use native TAEH3 preview with Tela 0.5.22+ and `models/vae_approx/taeh3_decoder_int8.safetensors`. The minimum versions below apply to generation.
+Workflows 01–05 and 09 use native TAEH3 preview with Tela 0.5.22+ and `models/vae_approx/taeh3_decoder_int8.safetensors`. The minimum versions below apply to generation.
 
-工作流 01–05 的原生 TAEH3 预览需要 Tela 0.5.22+ 和 `models/vae_approx/taeh3_decoder_int8.safetensors`。下表标注的是生成所需的最低版本。
+工作流 01–05 和 09 的原生 TAEH3 预览需要 Tela 0.5.22+ 和 `models/vae_approx/taeh3_decoder_int8.safetensors`。下表标注的是生成所需的最低版本。
 
 | Workflow | Scenario / 场景 | Min Tela | Highlights / 亮点 |
 | --- | --- | --- | --- |
@@ -18,5 +18,6 @@ Workflows 01–05 use native TAEH3 preview with Tela 0.5.22+ and `models/vae_app
 | [06_long_video_grouped_extend.json](06_long_video_grouped_extend.json) | Long Video Grouped `extend` / 长视频原生双锁续写 | `0.5.21+` | 4 chained windows + `Overlap=39` (`39+51k` video+audio lock) + `grouped` + `continuation=extend` + `Resume Groups` |
 | [07_video_dub_lossless.json](07_video_dub_lossless.json) | Lossless Video Dub / 无损视频配音 | `0.5.21+` | `Tela Video Dub` (`--dub`), skips Video VAE decode, `-c:v copy` remux, optional voice ref & `Audio Lock Window` |
 | [08_t2va_and_relayvsr_upscale.json](08_t2va_and_relayvsr_upscale.json) | H3 + RelayVSR Upscale / 生成与超分一条龙 | `0.5.20+` | `Tela H3 Sampler` -> `Tela RelayVSR` (`960×544 → 1920×1088` ×2/×4) preserving audio / 生成直连超分并保留音轨 |
+| [09_spectral_spark.json](09_spectral_spark.json) | Spectral Tracing + Spark / 频域加速 | `0.5.23+` | Single native window / 仅限原生单窗口 |
 
 > **API prompt examples / API 示例**：Minimal headless API payloads are in [docs/long-video.api.json](../docs/long-video.api.json) and [docs/relayvsr.api.json](../docs/relayvsr.api.json).

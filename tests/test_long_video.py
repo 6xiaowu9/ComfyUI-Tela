@@ -253,6 +253,15 @@ class FileRenderTests(unittest.TestCase):
         times = np.array([float(t) for t in info.splitlines()])
         np.testing.assert_allclose(times, np.arange(4102) / 24, atol=0.00005, rtol=0)
 
+    def test_rgb_output_is_limited_bt709(self):
+        video_io.encode_rgb(self.target, np.zeros((5, 32, 64, 3), dtype=np.uint8))
+        info = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+            "stream=color_range,color_space,color_transfer,color_primaries", "-of", "json", str(self.target)
+        ]))
+        self.assertEqual(info["streams"][0], dict(color_range="tv", color_space="bt709",
+                                                  color_transfer="bt709", color_primaries="bt709"))
+
     def test_cancellation_keeps_no_partial_video(self):
         video_io.encode_rgb(self.root / "clip.mp4", np.zeros((5, 32, 64, 3), dtype=np.uint8))
 

@@ -22,6 +22,51 @@ GUIDANCE_MODES = ("linear", "zero-star", "apg")
 GUIDANCE_NORM_STAGES = ("post", "pre")
 REFINER_RESIDENCIES = ("auto", "host")
 CUDA_GRAPH_MODES = ("off", "auto", "on")
+SPECTRAL_SAMPLERS = ("euler", "lcm", "piflow", "res_multistep", "dpmpp_2m")
+SPECTRAL_WINDOW_ERROR = ("Spectral Tracing requires one native window. Use native mode with one Tela Window "
+                         "and one prompt, or turn Spectral off for long videos. 仅支持单窗口，长视频请关闭 Spectral。")
+
+
+def spectral_option(mode, delta, min_scale, schedule):
+    if mode == "off":
+        return None
+    if mode == "on":
+        if not 0 < delta < 1 or not 0 <= min_scale <= 1:
+            raise ValueError("Spectral Tracing requires 0 < Delta < 1 and 0 ≤ Min Scale ≤ 1.")
+        return f"on:{delta:g}:{min_scale:g}"
+    if mode != "fixed":
+        raise ValueError("Choose off, on or fixed for Spectral Tracing.")
+    stages = [item.strip() for item in schedule.split(",")]
+    sizes = {}
+    for stage in stages:
+        size, _, step = stage.partition("@")
+        if not re.fullmatch(r"[0-9]+", step) or int(step) in sizes:
+            raise ValueError("Spectral stages need unique steps, e.g. 0.65@0,1.0@2.")
+        if re.fullmatch(r"[0-9]+x[0-9]+", size):
+            sizes[int(step)] = tuple(map(int, size.split("x")))
+            if any(side <= 0 or side % 2 for side in sizes[int(step)]):
+                raise ValueError("Spectral latent HxW must use positive even sizes.")
+        elif not re.fullmatch(r"(?:[0-9]+\.?[0-9]*|\.[0-9]+)", size) or not 0 < float(size) <= 1:
+            raise ValueError("Spectral stages require scale in (0, 1] or latent HxW, e.g. 30x52@0.")
+        else:
+            sizes[int(step)] = (float(size),)
+    if 0 not in sizes:
+        raise ValueError("Spectral schedule must start at step 0.")
+    ordered_sizes = [sizes[step] for step in sorted(sizes)]
+    for before, after in zip(ordered_sizes, ordered_sizes[1:]):
+        # Mixed scale / HxW stages need the engine's target latent dimensions.
+        if len(before) == len(after) and any(a > b for a, b in zip(before, after)):
+            raise ValueError("Spectral schedule sizes must not shrink.")
+    return "fixed:" + ",".join(stages)
+
+
+def render_window_options(plan, spectral):
+    if spectral:
+        if len(plan.windows) != 1:
+            raise ValueError(SPECTRAL_WINDOW_ERROR)
+        # Tela rejects even a single explicit window when spectral tracing is active.
+        return [f"spectral={spectral}"]
+    return [f"window-frames={plan.window_frames}", f"window-overlap={plan.overlap}", f"window-blend={plan.blend}"]
 
 
 def reference_megapixels(mode, height, width, target_mp):

@@ -634,15 +634,15 @@ def _tail(path, limit=24000):
         return log.read().decode("utf-8", errors="replace")
 
 
-def _low_step_warning(path):
-    # Tela decides whether the checkpoint, LoRAs and effective schedule warrant a warning.
+def _engine_warnings(path):
     with path.open(encoding="utf-8", errors="replace") as log:
         for line in log:
             if "with no LoRA can produce under-denoised video and quiet audio" in line:
                 match = re.search(r"\brunning \d+ steps on .+", line)
                 if match:
-                    return match.group().strip()
-    return None
+                    yield "low_step_no_lora", match.group().strip()
+            elif "unmatched/incompatible tensor(s)" in line and "adapter(s); skipped " in line:
+                yield "lora_skipped", line.strip()
 
 
 def _events(stream):
@@ -736,13 +736,16 @@ def run_worker(directory, runtime, job, plan, report, preview_max_resolution=102
     preview_meta = None
     pending_preview = None
     preview_enabled = preview_pool is not None
-    check_warning = not job.get("relayvsr") and not job.get("dub")
+    seen_warnings = set()
 
-    def report_low_steps():
-        nonlocal check_warning
-        if check_warning and (warning := _low_step_warning(log_path)):
-            report({"phase": "warning", "message": warning, "code": "low_step_no_lora"})
-            check_warning = False
+    def report_warnings():
+        if job.get("relayvsr"):
+            return
+        for code, message in _engine_warnings(log_path):
+            if (code == "low_step_no_lora" and job.get("dub")) or message in seen_warnings:
+                continue
+            seen_warnings.add(message)
+            report({"phase": "warning", "message": message, "code": code})
 
     done = None
     # Device-wide free memory includes the native worker, unlike PyTorch's
@@ -806,7 +809,7 @@ def run_worker(directory, runtime, job, plan, report, preview_max_resolution=102
                         elif phase == "upscale":
                             bar.update_absolute(event["completed"], event["total"])
                         elif phase == "sample":
-                            report_low_steps()
+                            report_warnings()
                             if plan is not None:
                                 _verify_windows(log_path, plan)
                             bar.update_absolute(0, max(1, event["total"]))
@@ -846,7 +849,7 @@ def run_worker(directory, runtime, job, plan, report, preview_max_resolution=102
             if reason:
                 raise WorkerMemoryError(reason, last)
             raise RuntimeError(f"Tela worker exited with code {process.returncode}: {last or 'No result was returned.'}")
-        report_low_steps()  # Also handle buffered logs and workers without a sample event.
+        report_warnings()  # Also handle buffered logs and workers without a sample event.
         if not job.get("relayvsr") and not job.get("dub") and plan is not None:
             _verify_windows(log_path, plan, require_report=len(plan.windows) > 1)
     finally:

@@ -22,7 +22,7 @@ from urllib.request import Request, urlopen
 import zipfile
 
 
-VERSION = "0.5.22"
+VERSION = "0.5.23"
 ABI = 5
 MIN_PATCH = 5
 ROOT = Path(__file__).resolve().parent
@@ -30,12 +30,12 @@ WORKER = ROOT / "native_worker.py"
 INSTALL_DIR = ROOT / ".runtime"
 CONFIG_PATH = INSTALL_DIR / "config.json"
 RELEASES = {
-    "linux": ("tela-linux-x86_64-cu128.tar.gz", "b3bcdfdaec08f4148c8a8e7e1228def7788dd4d0a893421bc4e14ba1d374ecc9"),
-    "win32": ("tela-windows-x86_64-cu128.zip", "d1a76a8dd03153e77204ad98838e58db03e4f537abde2073e8d00485f54ab1d5"),
+    "linux": ("tela-linux-x86_64-cu128.tar.gz", "0f7e0c457a3b0cc5cba17e01085990e8bca810f8dfb28a7c32c1dc8df304c917"),
+    "win32": ("tela-windows-x86_64-cu128.zip", "d80e745293950080f81729f4c6e7c6f33046633016e08e7a13fc7e7b428cfce2"),
 }
 RELEASES_CU134 = {
-    "linux": ("tela-linux-x86_64-cu134.tar.gz", "fbcdf164e011e9f9678e4fa904cd99042be86e6e94039c58c97a2872a6727886"),
-    "win32": ("tela-windows-x86_64-cu134.zip", "7de7cda1ccf16f6b56bc30c4e139a428a7bb791be1f83a6e863446692374efbc"),
+    "linux": ("tela-linux-x86_64-cu134.tar.gz", "ef45d6772aa52866d3db34d156c29444f06104d855ac7333657a1174d8f0fe80"),
+    "win32": ("tela-windows-x86_64-cu134.zip", "7b345092fd3275c417b1a3fb90b2b7b94cc9ca97d015395399b573aedf60bc0a"),
 }
 VALID_CUDA_VARIANTS = ("cu128", "cu134")
 _DOWNLOAD_LOCK = Lock()
@@ -154,7 +154,7 @@ def _probe_nvidia_smi():
         drv = re.search(r"Driver Version:\s*([0-9.]+)", result.stdout)
         if drv:
             info["driver_version"] = drv[1]
-        match = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", result.stdout)
+        match = re.search(r"CUDA (?:UMD )?Version:\s*(\d+)\.(\d+)", result.stdout)
         if match:
             major, minor = int(match[1]), int(match[2])
             info["driver_cuda"] = f"{major}.{minor}"

@@ -198,6 +198,14 @@ Stacks training-free steering vectors (Tela 0.5.20+) and connects to the sampler
 
 Configures MiniMax-H3 Fun ControlNet (v1/v2, Tela 0.5.20+) and connects to the sampler's **ControlNet** input. Select a pruned ControlNet `.safetensors` from `models/model_patches` or `models/controlnet`, connect a **Control Media** image or video (depth, pose, or Canny), and set **Strength**, **Start**, and **End** (`0 <= start <= end <= 1`). Requires a single sampling window, a pruned INT8/BF16 H3 checkpoint (unpruned Comfy-Org checkpoints are rejected with ControlNet), and `ffmpeg`/`ffprobe` (on `PATH` or via `TELA_FFMPEG` / `TELA_FFPROBE`).
 
+## Tela Spectral Tracing
+
+Connect **Tela Spectral Tracing** to the matching H3 Sampler input to enable automatic coarse-to-fine diffusion (Tela 0.5.23+). Use one native window, optionally with Spark. For long videos disconnect it or select `off` to use engine defaults.
+
+In `on` mode Delta is the noise threshold (default 0.01, strictly between 0 and 1). Min Scale accepts 0 for auto or a fraction up to 1. In `fixed` mode set Schedule to scales such as `0.65@0,1.0@2` or latent HxW such as `30x52@0,46x80@2`. Start at step 0, keep sizes nondecreasing and use steps below the effective step count.
+
+Use one prompt without `||` segments. The sampler socket flags multiple windows or grouped mode, and execution checks again. Disable ControlNet, Guidance stages and SLG, and set Keyframe Until to 0. Supported samplers are euler, lcm, piflow, res_multistep and dpmpp_2m. Render Info records the option in `spectral` or null when omitted.
+
 ## Tela Guidance
 
 Configures composable CFG guidance (`--guidance`) and Skip-Layer Guidance (`--slg`) for Tela 0.5.21+ and connects to `Tela H3 Sampler` or `Tela Video Dub`'s **Guidance** input (single window only; incompatible with `grouped` mode).

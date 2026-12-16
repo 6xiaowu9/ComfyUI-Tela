@@ -128,6 +128,9 @@ def encode_chunks(path, chunks, width, height, fps, audio_source=None, audio_cod
     timescale = fps.numerator * max(1, 24000 // fps.numerator)
     args = [media_tool("ffmpeg"), "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
             "-s", f"{width}x{height}", "-r", str(fps), "-i", "pipe:0", *audio, "-c:v", "libx264",
+            "-vf", "scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709",
+            "-color_range", "tv",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
             "-pix_fmt", "yuv420p", "-threads", "2", "-bf", "0", "-preset", "veryfast", "-crf", "17",
             "-maxrate", maxrate, "-bufsize", maxrate, "-video_track_timescale", str(timescale), str(path)]
     # stderr goes to the worker log, never an unread pipe.

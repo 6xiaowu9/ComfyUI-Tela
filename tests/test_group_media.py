@@ -167,7 +167,9 @@ class BackendTests(unittest.TestCase):
         message = ("running 6 steps on 基础.safetensors with no LoRA can produce under-denoised video "
                    "and quiet audio; pair with a turbo/distilled LoRA (or --dwd-adapter / FastH3-Omni), "
                    "or raise --steps to 20-30 with --cfg.")
+        skipped = "portrait.safetensors: loaded 2 adapter(s); skipped 3 unmatched/incompatible tensor(s) (1.0% of params, e.g. adaln)"
         for label, log, sampling in (
+            ("partial LoRA", f"{skipped}\n{skipped}\n", True),
             ("base", f"[warn] {message}\n[warn] {message}\n", True),
             ("custom sigmas", f"[warn] {message}\n", False),
             ("turbo", "running 6 steps on turbo.safetensors\n", True),
@@ -187,7 +189,7 @@ class BackendTests(unittest.TestCase):
                 with patch.object(b.subprocess, "Popen", side_effect=launch), patch.object(b, "_stop"):
                     b.run_worker(root, MagicMock(), {"preview_frames": 0}, None, events.append)
                 warnings = [e["message"] for e in events if e["phase"] == "warning"]
-                self.assertEqual(warnings, [message] if message in log else [])
+                self.assertEqual(warnings, [item for item in (message, skipped) if item in log])
 
     def test_error_classifier(self):
         classify = self.backend.memory_failure

@@ -1,4 +1,10 @@
 {
+  "0.5.22": {
+    "tela-linux-x86_64-cu128.tar.gz": "b3bcdfdaec08f4148c8a8e7e1228def7788dd4d0a893421bc4e14ba1d374ecc9",
+    "tela-windows-x86_64-cu128.zip": "d1a76a8dd03153e77204ad98838e58db03e4f537abde2073e8d00485f54ab1d5",
+    "tela-linux-x86_64-cu134.tar.gz": "fbcdf164e011e9f9678e4fa904cd99042be86e6e94039c58c97a2872a6727886",
+    "tela-windows-x86_64-cu134.zip": "7de7cda1ccf16f6b56bc30c4e139a428a7bb791be1f83a6e863446692374efbc"
+  },
   "0.5.21": {
     "tela-linux-x86_64-cu128.tar.gz": "6d3f4bfaaa75481b8471010152157d8f2f2cfeca147d4deee3f97a60175ad81f",
     "tela-windows-x86_64-cu128.zip": "5070637e50f69696ae19f60f13c9c3c858047b8c7a573b9738405f701bc98f30",

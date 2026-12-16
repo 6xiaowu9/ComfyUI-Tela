@@ -6,6 +6,7 @@ from .node import (
     TelaDialLoader,
     TelaEngineManager,
     TelaGuidance,
+    TelaSpectralTracing,
     TelaH3Sampler,
     TelaLoraLoader,
     TelaModelInspector,
@@ -28,7 +29,7 @@ class TelaExtension(ComfyExtension):
     async def get_node_list(self):
         return [
             TelaH3Sampler, TelaWindow, TelaAdvancedOptions,
-            TelaLoraLoader, TelaDialLoader, TelaControlNet, TelaGuidance,
+            TelaLoraLoader, TelaDialLoader, TelaControlNet, TelaGuidance, TelaSpectralTracing,
             TelaPreview, TelaStatusDisplay,
             TelaEngineManager, TelaModelInspector, TelaRelayVSR, TelaVideoDub,
         ]

@@ -39,6 +39,7 @@ LORAS = io.Custom("TELA_LORAS")
 DIALS = io.Custom("TELA_DIALS")
 CONTROLNET = io.Custom("TELA_CONTROLNET")
 GUIDANCE = io.Custom("TELA_GUIDANCE")
+SPECTRAL = io.Custom("TELA_SPECTRAL")
 LIVE_PREVIEW = io.Custom("TELA_LIVE_PREVIEW")
 STATUS = io.Custom("TELA_STATUS")
 ADVANCED_OPTIONS = io.Custom("TELA_ADVANCED_OPTIONS")
@@ -216,6 +217,31 @@ class TelaControlNet(io.ComfyNode):
             "end": float(end),
             "media": control_media,
         })
+
+
+class TelaSpectralTracing(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="ComfyTelaSpectralTracing", display_name="Tela Spectral Tracing", category="Tela/H3",
+            description="Tela 0.5.23+ coarse-to-fine diffusion. Single native window only. 多窗口长视频请关闭或断开此节点。",
+            inputs=[
+                _enum("mode", ["off", "on", "fixed"], display_name="Mode", default="on",
+                      tooltip="On adapts resolution automatically. Fixed uses Schedule. Off restores engine defaults."),
+                io.Float.Input("delta", display_name="Delta", default=0.01, min=0.000001, max=0.999999,
+                               step=0.001, tooltip="Noise threshold for on mode."),
+                io.Float.Input("min_scale", display_name="Min Scale", default=0.0, min=0.0, max=1.0,
+                               step=0.01, tooltip="Minimum scale for on mode. Zero selects automatically."),
+                io.String.Input("schedule", display_name="Schedule", default="0.65@0,1.0@2",
+                                tooltip="Fixed mode only. Use scale@step or latent HxW@step, starting at step 0."),
+            ],
+            outputs=[SPECTRAL.Output("spectral", display_name="Spectral Tracing")],
+        )
+
+    @classmethod
+    def execute(cls, mode="on", delta=0.01, min_scale=0.0, schedule="0.65@0,1.0@2"):
+        option = sampling.spectral_option(mode, delta, min_scale, schedule)
+        return io.NodeOutput({"_kind": "spectral", "option": option})
 
 
 class TelaGuidance(io.ComfyNode):
@@ -918,6 +944,8 @@ class TelaH3Sampler(io.ComfyNode):
                                tooltip="Connect Tela Guidance for composable CFG (--guidance) and Skip-Layer Guidance (--slg) (Tela 0.5.21+, single window)."),
                 ADVANCED_OPTIONS.Input("advanced_options", display_name="Advanced Options", optional=True,
                                        tooltip="Optional Tela Advanced Options overriding defaults (sampler, window count, reference selection, audio/output mode, VRAM/RAM budgets, CFG, negative prompt, shifts, quantization, refiner residency, CUDA graph, Plato Key, keyframe release, prompt-only refs, and group retry/resume)."),
+                SPECTRAL.Input("spectral", display_name="Spectral Tracing", optional=True,
+                               tooltip="Tela 0.5.23+ · Single native window only / 仅限单窗口。Disconnect for engine defaults."),
             ],
             outputs=[
                 io.Latent.Output("video_latent", display_name="Video Latent"),
@@ -977,7 +1005,7 @@ class TelaH3Sampler(io.ComfyNode):
                 refiner_residency="auto", cuda_graph="off",
                 output_mode="auto", execution_mode="native", group_size=6, continuation="overlap_video",
                 resume_groups=False, return_latent=False, video_vram_reserve_gb=0.0, video_ram_reserve_gb=0.0, retry_group_oom=True,
-                archive_latents=False, advanced_options=None):
+                archive_latents=False, advanced_options=None, spectral=None):
         adv_opts = _unpack_options(advanced_options, "advanced", "Tela Advanced Options")
         if adv_opts:
             native_sampler = adv_opts.get("native_sampler", native_sampler)
@@ -1010,6 +1038,7 @@ class TelaH3Sampler(io.ComfyNode):
         guidance_needs_cfg = bool(guidance_cfg.get("needs_cfg")) if guidance_cfg else False
         guidance_has_slg = bool(guidance_cfg.get("has_slg")) if guidance_cfg else False
         has_guidance = bool(guidance_opt or slg_opt)
+        spectral_opt = _unpack_options(spectral, "spectral", "Tela Spectral Tracing").get("option")
         negative_prompt = "" if negative_prompt is None else negative_prompt
         if not 0 <= int(group_size) <= 212:
             raise ValueError("Windows Per Group must be in [0, 212].")
@@ -1034,7 +1063,7 @@ class TelaH3Sampler(io.ComfyNode):
             if event["phase"] == "preview_error":
                 preview_error = event["message"]
             if event["phase"] == "warning":
-                if event.get("code") == "low_step_no_lora" and event["message"] in warnings:
+                if event.get("code") in ("low_step_no_lora", "lora_skipped") and event["message"] in warnings:
                     return
                 warnings.append(event["message"])
             if event["phase"] == "step":
@@ -1055,6 +1084,20 @@ class TelaH3Sampler(io.ComfyNode):
                 raise ValueError("Unknown Tela output or execution mode.")
             file_output = output_mode == "video" or (output_mode == "auto" and "4" in slots)
             grouped = execution_mode == "grouped"
+            if isinstance(windows, dict):
+                entries = tuple(entry for group in sampling.ordered(windows) for entry in group)
+            else:
+                entries = tuple(windows or ())
+            if not entries:
+                raise ValueError("Connect at least one Tela Window.")
+            sampler = sampling.sampler_name(native_sampler if sampler is None else sampler)
+            if spectral_opt:
+                if grouped or len(entries) != 1 or len(sampling.prompt_parts([entries[0][0]])) > 1:
+                    raise ValueError(sampling.SPECTRAL_WINDOW_ERROR)
+                if controlnet is not None or has_guidance or keyframe_until:
+                    raise ValueError("Spectral Tracing requires no ControlNet, no active Guidance/SLG and Keyframe Until 0.")
+                if sampler not in sampling.SPECTRAL_SAMPLERS:
+                    raise ValueError("Spectral Tracing requires one of: " + ", ".join(sampling.SPECTRAL_SAMPLERS))
             if archive_latents and not file_output:
                 raise ValueError("Archive Latents requires Video output. For Images, connect Video Latent to Save Latent.")
             if (file_output and "2" in slots) or (not file_output and "4" in slots):
@@ -1070,12 +1113,6 @@ class TelaH3Sampler(io.ComfyNode):
                 video_io.check_tools(audio=source_audio is not None or audio_mode != "none")
             model = backend.model_path("diffusion_models", checkpoint)
             report_quant = headers.inspect(model)
-            if isinstance(windows, dict):
-                entries = tuple(entry for group in sampling.ordered(windows) for entry in group)
-            else:
-                entries = tuple(windows or ())
-            if not entries:
-                raise ValueError("Connect at least one Tela Window.")
             pictures = sampling.connected_references(reference_images, "全局图像", expand=backend.image_batch)
             videos = sampling.connected_references(reference_videos, "全局视频")
             for index, entry in enumerate(entries):
@@ -1091,7 +1128,6 @@ class TelaH3Sampler(io.ComfyNode):
                 report({"phase": "quant", "report": report_quant})
                 count = report_quant["repairable"] + report_quant["blocked"]
                 raise ValueError(f"Found {count} incompatible .comfy_quant markers. Use Inspect Model on this node.")
-            sampler = sampling.sampler_name(native_sampler if sampler is None else sampler)
             if attention not in ("auto", "dense", "spark"):
                 raise ValueError("Invalid attention setting.")
             if not (0.1 <= video_shift <= 40 and 0.1 <= audio_shift <= 40):
@@ -1167,6 +1203,10 @@ class TelaH3Sampler(io.ComfyNode):
                 flow.set_parameters(shift=video_shift)
                 sigmas = samplers.calculate_sigmas(flow, scheduler, steps)
             knots = sampling.schedule(steps, sigmas)
+            step_count = len(sigmas) - 1 if sigmas is not None else steps
+            if spectral_opt and spectral_opt.startswith("fixed:"):
+                if any(int(stage.split("@")[1]) >= step_count for stage in spectral_opt[6:].split(",")):
+                    raise ValueError(f"Spectral schedule steps must be below {step_count}.")
             if custom_sigmas:
                 report({"phase": "steps", "steps": len(sigmas) - 1})
             first = backend.keyframe(first_frame, "first_frame")
@@ -1385,6 +1425,8 @@ class TelaH3Sampler(io.ComfyNode):
                 raise ValueError("Prompt-Only Refs requires Tela 0.5.20 or later.")
             if report_quant.get("unpruned_adaln") and (engine_patch is None or engine_patch < 21):
                 raise ValueError("Unpruned Comfy-Org H3 checkpoints require Tela 0.5.21 or later (or use a pruned checkpoint).")
+            if spectral_opt and (engine_patch is None or engine_patch < 23):
+                raise ValueError("Spectral Tracing requires Tela 0.5.23 or later. Update in Tela Engine Manager or turn Spectral off.")
             if has_guidance and (engine_patch is None or engine_patch < 21):
                 raise ValueError("Tela Guidance (--guidance / --slg) requires Tela 0.5.21 or later.")
             if refiner_residency == "host" and (engine_patch is None or engine_patch < 21):
@@ -1443,6 +1485,7 @@ class TelaH3Sampler(io.ComfyNode):
                 plan = sampling.plan_windows(work, len(parts), available, policy=window_policy,
                                              exact_count=exact_count, **budgets)
                 groups = [sampling.RenderGroup(0, 0, 0, plan)]
+            window_options = sampling.render_window_options(plan, spectral_opt)
             if len(plan.windows) > 1 or grouped:
                 if sampler in sampling.HISTORY_SAMPLERS and plan.blend != "pin":
                     raise ValueError(f"{sampler} requires one window or pin blend for multi-window renders.")
@@ -1454,7 +1497,6 @@ class TelaH3Sampler(io.ComfyNode):
                     raise ValueError("ControlNet requires one sampling window.")
                 if keyframe_until and (first is not None or last is not None or frame_pins):
                     raise ValueError("Keyframe Until above 0 requires one sampling window when keyframes are active.")
-            step_count = len(sigmas) - 1 if sigmas is not None else steps
             if step_count <= 4 and (len(plan.windows) > 1 or (grouped and any(len(g.plan.windows) > 1 for g in groups))) and spark_reblock_reuse and attention != "dense":
                 report({"phase": "warning", "message": (
                     "Few-step (<= 4) multi-window renders with Spark Reblock Reuse enabled may lose the subject in later windows. "
@@ -1545,8 +1587,7 @@ class TelaH3Sampler(io.ComfyNode):
                     f"sampler={sampler}", knots, f"shift={video_shift:g}/{audio_shift:g}", "lora=none",
                     *(f"lora={path}:{strength:g}" + (":branch" if mode == "branch" else "") for path, strength, mode in active_loras),
                     f"audio=forced:{audio_lock}" if audio_lock else f"audio={audio_mode}",
-                    f"vram-budget={plan.vram_cap_mib}mb", f"window-frames={plan.window_frames}",
-                    f"window-overlap={plan.overlap}", f"window-blend={plan.blend}",
+                    f"vram-budget={plan.vram_cap_mib}mb", *window_options,
                     f"guide-megapixels={sampling.GUIDE_MEGAPIXELS:g}",
                     f"preview={preview_model}" if preview_model else "preview=off", *extras,
                 ]
@@ -1693,7 +1734,7 @@ class TelaH3Sampler(io.ComfyNode):
                                                           return_audio="1" in slots, return_latent=return_latent)
             summary = {**result, "run": execution, "checkpoint": model.name, "gpu": resources.get("gpu"),
                        "width": width, "height": height, "frames": frames, "seed": seed, "sampler": sampler,
-                       "scheduler": scheduler, "step_count": step_count,
+                       "scheduler": scheduler, "step_count": step_count, "spectral": spectral_opt,
                        "mode": mode, "capability": capability, "unpruned_adaln": bool(report_quant.get("unpruned_adaln")),
                        "controlnet": controlnet is not None, "guidance": guidance_opt, "slg": slg_opt,
                        "audio_mode": audio_mode, "reference_selection": reference_selection,
