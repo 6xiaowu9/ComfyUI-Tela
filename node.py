@@ -311,7 +311,7 @@ def _resolve_preview_source(nodes, link):
 
 
 def _preview_settings(dynprompt, unique_id):
-    settings = {"preview_method": "auto", "taeh3_model": "auto", "preview_frames": 0, "max_resolution": 1024, "jpeg_quality": 80}
+    settings = dict(_preview_config(), preview_frames=0)
     target = str(unique_id)
     nodes = _prompt_node_map(dynprompt)
     for node_data in nodes.values():
@@ -324,10 +324,9 @@ def _preview_settings(dynprompt, unique_id):
     return settings
 
 
-def _preview_config(preview_method="auto", taeh3_model="auto", preview_frames=16,
+def _preview_config(taeh3_model="auto", preview_frames=16,
                     max_resolution=1024, jpeg_quality=80, **_):
     settings = {
-        "preview_method": preview_method if preview_method in ("auto", "taeh3", "latent_rgb") else "auto",
         "taeh3_model": (taeh3_model.strip() or "auto") if isinstance(taeh3_model, str) else "auto",
         "preview_frames": 16, "max_resolution": 1024, "jpeg_quality": 80,
     }
@@ -340,20 +339,21 @@ def _preview_config(preview_method="auto", taeh3_model="auto", preview_frames=16
 
 class TelaPreview(io.ComfyNode):
     @classmethod
+    def validate_inputs(cls, taeh3_model="auto"):
+        # Saved workflows can reference a removed decoder. Resolve it against
+        # ComfyUI's local model list at render time so only preview is affected.
+        return True if isinstance(taeh3_model, str) else "Expected a TAEH3 model name."
+
+    @classmethod
     def define_schema(cls):
-        approx_models = [name for name in folder_paths.get_filename_list("vae_approx")
-                         if name.lower().endswith((".safetensors", ".pth", ".pt"))]
         return io.Schema(node_id=PREVIEW_ID, display_name="Tela Live Preview", category="Tela/H3",
                          is_output_node=True, inputs=[
                              LIVE_PREVIEW.Input("preview", display_name="Live Preview"),
-                             io.Combo.Input("preview_method", options=["auto", "taeh3", "latent_rgb"],
-                                            display_name="Preview Method", default="auto", optional=True, socketless=True,
-                                            tooltip="auto uses the selected TAEH3 model when available, otherwise latent_rgb."),
-                             io.Combo.Input("taeh3_model", options=["auto", *approx_models],
+                             io.Combo.Input("taeh3_model", options=["auto", *backend.taeh3_choices()],
                                             display_name="TAEH3 Model", default="auto", optional=True, socketless=True,
-                                            tooltip="Select a TAEH3 decoder from models/vae_approx, or keep auto."),
+                                            tooltip="Native TAEH3 requires Tela 0.5.22+. Auto prefers taeh3_decoder_int8.safetensors in models/vae_approx or models/vae."),
                              io.Int.Input("preview_frames", display_name="Preview Frames", default=16, min=1, max=120, optional=True, socketless=True,
-                                          tooltip="Maximum frames per sampling step. 1 shows the first frame. TAEH3 samples decoded frames; Latent2RGB samples latent frames."),
+                                          tooltip="Maximum frames per sampling step. 1 shows the first frame of the native TAEH3 preview."),
                              io.Int.Input("fps", display_name="Preview FPS", default=8, min=1, max=60, optional=True, socketless=True),
                              io.Int.Input("max_resolution", display_name="Max Resolution", default=1024, min=128, max=2048, step=64, optional=True, socketless=True),
                              io.Int.Input("jpeg_quality", display_name="JPEG Quality", default=80, min=30, max=100, optional=True, socketless=True),
@@ -361,27 +361,12 @@ class TelaPreview(io.ComfyNode):
                          ])
 
     @classmethod
-    def execute(cls, preview, preview_method="auto", taeh3_model="auto", preview_frames=16, fps=8,
+    def execute(cls, preview, taeh3_model="auto", preview_frames=16, fps=8,
                 max_resolution=1024, jpeg_quality=80, loop=True):
-        config = _preview_config(preview_method, taeh3_model, preview_frames, max_resolution, jpeg_quality)
-        ui = {key: value for key, value in preview.items() if key not in ("latent", "config")}
-        if "latent" not in preview and not ui.get("error") and (not ui.get("history") or preview.get("config") != config):
-            ui["error"] = "Video mode has no saved latent. Re-run to refresh the live preview."
-        if "latent" in preview and (preview.get("config") != config or not ui.get("history")):
-            ui.update(history=[], error=None)
-            try:
-                samples = preview["latent"]["samples"][0].movedim(1, 0).numpy()
-                try:
-                    encoder = backend.PreviewEncoder(**config, device=model_management.get_torch_device())
-                    encoded = encoder.encode(samples)
-                except Exception:
-                    encoder = backend.PreviewEncoder(**config)
-                    encoded = encoder.encode(samples)
-                ui["history"] = [{**encoded, "final": True}]
-            except model_management.InterruptProcessingException:
-                raise
-            except Exception as error:
-                ui["error"] = str(error)
+        config = _preview_config(taeh3_model, preview_frames, max_resolution, jpeg_quality)
+        ui = {key: value for key, value in preview.items() if key != "config"}
+        if not ui.get("error") and (not ui.get("history") or preview.get("config") != config):
+            ui["error"] = "Run the sampler again to capture native TAEH3 previews with these settings."
         return io.NodeOutput(ui={"tela_preview": [{**ui, "fps": fps, "loop": loop}]})
 
 
@@ -1049,6 +1034,8 @@ class TelaH3Sampler(io.ComfyNode):
             if event["phase"] == "preview_error":
                 preview_error = event["message"]
             if event["phase"] == "warning":
+                if event.get("code") == "low_step_no_lora" and event["message"] in warnings:
+                    return
                 warnings.append(event["message"])
             if event["phase"] == "step":
                 history.append({key: value for key, value in event.items() if key != "phase"})
@@ -1313,8 +1300,6 @@ class TelaH3Sampler(io.ComfyNode):
             media_bytes += sum(wave.numel() * wave.element_size() for wave, _ in audio_refs)
             if fixed is not None:
                 media_bytes += fixed[0].numel() * fixed[0].element_size()
-            if file_output and client is not None and preview_cfg["preview_frames"]:
-                media_bytes += backend.PreviewEncoder.max_snapshot_bytes * (PREVIEW_HISTORY_LIMIT + 1)
             if grouped and continuation == "anchor":
                 media_bytes += width * height * 3
             for image in (first, last):
@@ -1353,12 +1338,6 @@ class TelaH3Sampler(io.ComfyNode):
                  [seconds for seconds, scope in tracks if scope in (None, index)])
                 for index in range(len(entries) if scoped else 1)
             )
-            work = sampling.Workload(
-                width, height, frames, media_bytes=media_bytes,
-                model_buffer_bytes=sampling.MIB * 1024 + min(sampling.MIB * 2048, text.stat().st_size // 12),
-                reference_loads=reference_loads, with_audio=audio_mode != "none",
-                file_output=file_output, return_latent=return_latent, guide_rgb_sizes=tuple(file_guides),
-            )
             device = backend.cuda_device()
             report({"phase": "resources"})
             model_management.throw_exception_if_processing_interrupted()
@@ -1366,6 +1345,26 @@ class TelaH3Sampler(io.ComfyNode):
             model_management.soft_empty_cache()
             engine, resources = runtime.ensure(device, install_report)
             engine_patch = runtime._supported_patch(engine.version)
+            preview_model = None
+            if client is not None and preview_cfg["preview_frames"]:
+                if engine_patch is None or engine_patch < 22:
+                    report({"phase": "preview_error", "message": "Native TAEH3 requires Tela 0.5.22 or later."})
+                else:
+                    try:
+                        preview_model = backend.taeh3_path(preview_cfg["taeh3_model"])
+                    except (ValueError, OSError) as error:
+                        report({"phase": "preview_error", "message": str(error)})
+            if preview_model:
+                # Allow for native RGB and the current and pending JPEG encoder inputs.
+                snapshot_bytes = width * height * 3 * min(frames, preview_cfg["preview_frames"])
+                media_bytes += 3 * snapshot_bytes
+                media_bytes += backend.PreviewEncoder.max_snapshot_bytes * (PREVIEW_HISTORY_LIMIT + 1)
+            work = sampling.Workload(
+                width, height, frames, media_bytes=media_bytes,
+                model_buffer_bytes=sampling.MIB * 1024 + min(sampling.MIB * 2048, text.stat().st_size // 12),
+                reference_loads=reference_loads, with_audio=audio_mode != "none",
+                file_output=file_output, return_latent=return_latent, guide_rgb_sizes=tuple(file_guides),
+            )
             if ram_budget and (engine_patch is None or engine_patch < 9):
                 raise ValueError("RAM Budget requires Tela 0.5.9 or later.")
             if sampler == "res_2s" and (engine_patch is None or engine_patch < 19):
@@ -1548,7 +1547,8 @@ class TelaH3Sampler(io.ComfyNode):
                     f"audio=forced:{audio_lock}" if audio_lock else f"audio={audio_mode}",
                     f"vram-budget={plan.vram_cap_mib}mb", f"window-frames={plan.window_frames}",
                     f"window-overlap={plan.overlap}", f"window-blend={plan.blend}",
-                    f"guide-megapixels={sampling.GUIDE_MEGAPIXELS:g}", "preview=off", *extras,
+                    f"guide-megapixels={sampling.GUIDE_MEGAPIXELS:g}",
+                    f"preview={preview_model}" if preview_model else "preview=off", *extras,
                 ]
                 if sound_model is not None:
                     options.append(f"audio-vae={sound_model.resolve()}")
@@ -1590,12 +1590,10 @@ class TelaH3Sampler(io.ComfyNode):
                     "library": str(engine.library), "device": device, "options": options, "width": width, "height": height, "frames": frames,
                     "seed": seed, "sampler": sampler, "prompt": sampling.render_prompt(parts), "pictures": refs, "guides": guide_files,
                     "cfg": cfg, "negative_prompt": negative_prompt if cfg > 1 else "",
-                    "audio_refs": audio_files, "preview_frames": preview_cfg["preview_frames"] if client is not None else 0,
+                    "audio_refs": audio_files, "preview_frames": preview_cfg["preview_frames"] if preview_model else 0,
                 }
-                preview_options = dict(preview_method=preview_cfg["preview_method"],
-                                       preview_max_resolution=preview_cfg["max_resolution"],
-                                       preview_jpeg_quality=preview_cfg["jpeg_quality"],
-                                       preview_taeh3_model=preview_cfg["taeh3_model"])
+                preview_options = dict(preview_max_resolution=preview_cfg["max_resolution"],
+                                       preview_jpeg_quality=preview_cfg["jpeg_quality"])
                 video = None
                 if not file_output:
                     result = backend.run_worker(directory, engine, job, plan, report, **preview_options)
@@ -1616,7 +1614,8 @@ class TelaH3Sampler(io.ComfyNode):
                         # Free VRAM and preview clients vary between retries. Only
                         # render inputs and the actual group grid identify a job.
                         identity = {k: v for k, v in job.items() if k not in ("options", "preview_frames")}
-                        identity["options"] = [opt for opt in options if not opt.startswith(("vram-budget=", "ram-budget="))]
+                        identity["options"] = ["preview=off" if opt.startswith("preview=") else opt
+                                               for opt in options if not opt.startswith(("vram-budget=", "ram-budget="))]
                         signature = {
                             "version": 2, "engine": engine.version, "continuation": continuation,
                             "media": backend.media_digest(pictures, guides, audio_refs, audio_scopes, first, last,
@@ -1704,8 +1703,6 @@ class TelaH3Sampler(io.ComfyNode):
             report({key: value for key, value in summary.items() if key not in ("steps", "plan", "warnings")})
             preview = {"mode": mode, "run": execution, "steps": history, "history": preview_history,
                        "config": preview_cfg, "error": preview_error}
-            if outputs[0] is not None:
-                preview["latent"] = outputs[0]
             return io.NodeOutput(*outputs, preview, video, summary, ui={"tela": [summary]})
         except model_management.InterruptProcessingException:
             report({"phase": "cancelled"})

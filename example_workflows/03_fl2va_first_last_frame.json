@@ -13,7 +13,7 @@
       ],
       "size": [
         450,
-        420
+        600
       ],
       "flags": {},
       "order": 0,
@@ -23,7 +23,7 @@
       "title": "03 · Guide / 使用说明",
       "properties": {},
       "widgets_values": [
-        "【03 · 首尾帧生视频 / 首尾闭环（FL2VA）】\n1. 推荐模型：minimax_h3_fl2va_pruned_int8_convrot.safetensors（0.5.21+ 也可加载未裁剪 FL2VA 权重）。\n2. 仅图生视频（I2V）：断开 Last Frame 连线即可；首尾接同一张图可做无缝循环。\n3. 8 步加速：在 Tela LoRA Loader 启用 8 步 FL2V Turbo LoRA，将 Steps 改为 8、Video Shift 改为 6.0。\n4. 动作释放：若首尾锁太死，可在 Advanced Options 设置 Keyframe Until（如 0.85，仅单窗）。\n\n---\n[03 · First/Last-Frame Video & Loops (FL2VA)]\n1. Checkpoint: minimax_h3_fl2va_pruned_int8_convrot.safetensors (0.5.21+ also loads unpruned FL2VA directly).\n2. I2V only: Disconnect Last Frame. Pass the same image to both First & Last Frame for a seamless loop.\n3. Fast 8-step turbo: Enable the 8-step FL2V Turbo LoRA in Tela LoRA Loader, set Steps=8 and Video Shift=6.0.\n4. Motion freedom: Set Keyframe Until (e.g. 0.85, single window) in Advanced Options to release anchors late in sampling."
+        "【03 · 首尾帧生视频 / 首尾闭环（FL2VA）】\n1. 推荐模型：minimax_h3_fl2va_pruned_int8_convrot.safetensors（0.5.21+ 也可加载未裁剪 FL2VA 权重）。\n2. 仅图生视频（I2V）：断开 Last Frame 连线即可；首尾接同一张图可做无缝循环。\n3. 8 步加速：在 Tela LoRA Loader 启用 8 步 FL2V Turbo LoRA，将 Steps 改为 8、Video Shift 改为 6.0。\n4. 动作释放：若首尾锁太死，可在 Advanced Options 设置 Keyframe Until（如 0.85，仅单窗）。\n原生预览需 Tela 0.5.22+ 和 models/vae_approx/taeh3_decoder_int8.safetensors。\n基础模型降至 10 步及以下时，请在 Render Info 查看低步数警告。\n\n---\n[03 · First/Last-Frame Video & Loops (FL2VA)]\n1. Checkpoint: minimax_h3_fl2va_pruned_int8_convrot.safetensors (0.5.21+ also loads unpruned FL2VA directly).\n2. I2V only: Disconnect Last Frame. Pass the same image to both First & Last Frame for a seamless loop.\n3. Fast 8-step turbo: Enable the 8-step FL2V Turbo LoRA in Tela LoRA Loader, set Steps=8 and Video Shift=6.0.\n4. Motion freedom: Set Keyframe Until (e.g. 0.85, single window) in Advanced Options to release anchors late in sampling.\nNative preview requires Tela 0.5.22+ and models/vae_approx/taeh3_decoder_int8.safetensors.\nFor base models at 10 steps or fewer, check Render Info for a low-step warning."
       ],
       "color": "#233",
       "bgcolor": "#2a3441"
@@ -33,7 +33,7 @@
       "type": "LoadImage",
       "pos": [
         40,
-        500
+        680
       ],
       "size": [
         320,
@@ -71,7 +71,7 @@
       "type": "LoadImage",
       "pos": [
         40,
-        850
+        1030
       ],
       "size": [
         320,
@@ -388,8 +388,8 @@
         300
       ],
       "size": [
-        340,
-        250
+        440,
+        560
       ],
       "flags": {},
       "order": 7,
@@ -408,7 +408,6 @@
       },
       "widgets_values": [
         "auto",
-        "auto",
         16,
         8,
         1024,
@@ -421,11 +420,11 @@
       "type": "ComfyTelaStatus",
       "pos": [
         1480,
-        590
+        920
       ],
       "size": [
-        340,
-        170
+        440,
+        340
       ],
       "flags": {},
       "order": 8,
@@ -514,7 +513,7 @@
       "title": "Keyframes / 首尾帧素材",
       "bounding": [
         20,
-        460,
+        640,
         360,
         720
       ],
@@ -541,8 +540,8 @@
       "bounding": [
         1460,
         80,
-        380,
-        700
+        480,
+        1200
       ],
       "color": "#6b4c8a",
       "font_size": 24,

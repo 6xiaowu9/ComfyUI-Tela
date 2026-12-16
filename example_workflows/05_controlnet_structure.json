@@ -13,7 +13,7 @@
       ],
       "size": [
         460,
-        420
+        540
       ],
       "flags": {},
       "order": 0,
@@ -23,7 +23,7 @@
       "title": "05 · Guide / 使用说明",
       "properties": {},
       "widgets_values": [
-        "【05 · ControlNet 结构控制（深度 / 姿态 / Canny）】\n1. 模型目录：裁剪版 ControlNet 放入 models/model_patches/ 或 models/controlnet/。\n2. 关键限制：必须搭配【裁剪版（*_pruned_*）INT8/BF16】H3 主模型，仅支持单窗 native；不可与 SLG 同用。\n3. 调参建议：Start=0.0、End=0.75（尾段交回纯 DiT 精修质感）；Depth/Pose 常用 Strength 1.2–1.5，Canny 常用 0.6–0.9。\n\n---\n[05 · ControlNet Structure Control (Depth / Pose / Canny)]\n1. Model folder: Place pruned ControlNet weights in models/model_patches/ or models/controlnet/.\n2. Constraints: Requires a pruned (*_pruned_*) INT8/BF16 H3 checkpoint and single-window native mode; incompatible with SLG.\n3. Tuning: Start=0.0, End=0.75 leaves late steps to DiT for cleaner lighting/texture. Use Strength 1.2-1.5 for Depth/Pose, 0.6-0.9 for Canny."
+        "【05 · ControlNet 结构控制（深度 / 姿态 / Canny）】\n1. 模型目录：裁剪版 ControlNet 放入 models/model_patches/ 或 models/controlnet/。\n2. 关键限制：必须搭配【裁剪版（*_pruned_*）INT8/BF16】H3 主模型，仅支持单窗 native；不可与 SLG 同用。\n3. 调参建议：Start=0.0、End=0.75（尾段交回纯 DiT 精修质感）；Depth/Pose 常用 Strength 1.2–1.5，Canny 常用 0.6–0.9。\n原生预览需 Tela 0.5.22+ 和 models/vae_approx/taeh3_decoder_int8.safetensors。\n\n---\n[05 · ControlNet Structure Control (Depth / Pose / Canny)]\n1. Model folder: Place pruned ControlNet weights in models/model_patches/ or models/controlnet/.\n2. Constraints: Requires a pruned (*_pruned_*) INT8/BF16 H3 checkpoint and single-window native mode; incompatible with SLG.\n3. Tuning: Start=0.0, End=0.75 leaves late steps to DiT for cleaner lighting/texture. Use Strength 1.2-1.5 for Depth/Pose, 0.6-0.9 for Canny.\nNative preview requires Tela 0.5.22+ and models/vae_approx/taeh3_decoder_int8.safetensors."
       ],
       "color": "#233",
       "bgcolor": "#2a3441"
@@ -33,7 +33,7 @@
       "type": "LoadVideo",
       "pos": [
         40,
-        500
+        620
       ],
       "size": [
         340,
@@ -65,7 +65,7 @@
       "type": "ComfyTelaControlNet",
       "pos": [
         420,
-        500
+        620
       ],
       "size": [
         360,
@@ -106,7 +106,7 @@
       "type": "ComfyTelaWindow",
       "pos": [
         420,
-        760
+        880
       ],
       "size": [
         360,
@@ -347,8 +347,8 @@
         320
       ],
       "size": [
-        340,
-        250
+        440,
+        560
       ],
       "flags": {},
       "order": 6,
@@ -367,7 +367,6 @@
       },
       "widgets_values": [
         "auto",
-        "auto",
         16,
         8,
         1024,
@@ -380,11 +379,11 @@
       "type": "ComfyTelaStatus",
       "pos": [
         1350,
-        610
+        940
       ],
       "size": [
-        340,
-        170
+        440,
+        340
       ],
       "flags": {},
       "order": 7,
@@ -465,7 +464,7 @@
       "title": "ControlNet Input / 结构控制信号",
       "bounding": [
         20,
-        460,
+        580,
         780,
         280
       ],
@@ -479,8 +478,8 @@
       "bounding": [
         840,
         100,
-        870,
-        700
+        970,
+        1200
       ],
       "color": "#2f6f4e",
       "font_size": 24,

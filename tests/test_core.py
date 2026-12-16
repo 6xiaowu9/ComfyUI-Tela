@@ -1,12 +1,13 @@
 import ctypes as c
 import hashlib
 import io
+import json
 from pathlib import Path
 import struct
 from subprocess import CompletedProcess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import zipfile
 
 import numpy as np
@@ -19,21 +20,73 @@ import sampling
 
 
 class PreviewCaptureTests(unittest.TestCase):
-    def test_capture_evenly_spaced_tokens_up_to_limit(self):
-        latent = np.arange(24 * 7 * 2 * 3, dtype=np.float32).reshape(24, 7, 2, 3)
-        event = native_worker.Progress(step=0, steps=2, video_t=7, video_h=2, video_w=3,
-                                       latent_channels=24, denoised=latent.ctypes.data_as(native_worker.PCM))
-        with tempfile.TemporaryDirectory() as temp:
-            directory = Path(temp)
-            for limit, indices in ((1, [0]), (3, [0, 3, 6]), (9, list(range(7)))):
-                with self.subTest(limit=limit):
-                    capture = native_worker.PreviewCapture(np, directory, limit)
-                    self.assertTrue(capture.copy(event, 1))
-                    self.assertTrue(capture.copy(event, 2))
-                    expected = latent[:, indices].transpose(1, 0, 2, 3)
-                    for seq in (1, 2):
-                        snapshot = np.load(directory / f"preview-{seq}.npy", allow_pickle=False)
-                        np.testing.assert_array_equal(snapshot, expected)
+    def test_native_rgb_capture_and_preview_failures(self):
+        job = dict(width=32, height=16, frames=22, pictures=[], guides=[], audio_refs=[], seed=1, prompt="",
+                   options=["preview=/模型/taeh3_decoder_int8.safetensors"], preview_frames=3)
+        rgb = np.arange(7 * 16 * 32 * 3, dtype=np.uint8).reshape(7, 16, 32, 3)
+        final = np.full((22, 16, 32, 3), 42, dtype=np.uint8)
+        latent = np.zeros((24, 7, 1, 2), dtype=np.float32)
+        for mode in ("native", "single", "missing", "empty", "invalid", "disabled"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
+                directory = Path(temp)
+                api = MagicMock(utf8_paths=True)
+                opened = []
+                buffer = rgb.copy()
+
+                def open_engine(options, count, callback, context):
+                    opened.append(options[0].decode())
+                    self.progress = callback
+                    return 0 if mode == "invalid" and len(opened) == 1 else 123
+
+                def spec(engine, ptr):
+                    out = c.cast(ptr, c.POINTER(native_worker.OutputSpec)).contents
+                    out.family, out.latent_c, out.fps = b"h3", 24, 24
+                    return 0
+
+                def get_frames(engine, ptr, n, w, h, fps):
+                    self.assertEqual(engine, 123)
+                    if mode != "empty":
+                        c.cast(ptr, c.POINTER(native_worker.RGB))[0] = buffer.ctypes.data_as(native_worker.RGB)
+                        for field, value in zip((n, w, h), (7, 32, 16)):
+                            c.cast(field, c.POINTER(c.c_int))[0] = value
+                    return 0
+
+                def render(engine, inputs, ptr):
+                    event = native_worker.Progress(stage=native_worker.STEP_X0, steps=1, step=0)
+                    self.progress(None, c.byref(event))
+                    buffer.fill(0)  # The engine reuses its buffer as soon as STEP_X0 returns.
+                    out = c.cast(ptr, c.POINTER(native_worker.Outputs)).contents
+                    out.frames = final.ctypes.data_as(native_worker.RGB)
+                    out.frame_count, out.height, out.width = final.shape[:3]
+                    out.latent, out.latent_floats = latent.ctypes.data_as(native_worker.PCM), latent.size
+                    return 0
+
+                api.open_ex.side_effect = open_engine
+                api.error.return_value = b"preview: invalid TAEH3 model"
+                api.get_output_spec.side_effect = spec
+                api.get_preview_frames = None if mode == "missing" else MagicMock(side_effect=get_frames)
+                api.render.side_effect = render
+                settings = dict(job)
+                if mode == "disabled":
+                    settings.update(preview_frames=0, options=["preview=off"])
+                if mode == "single":
+                    settings.update(preview_frames=1)
+                native_worker.render(directory, settings, api)
+                events = [json.loads(line) for line in (directory / "events.ndjson").read_text().splitlines()]
+                errors = [e for e in events if e["phase"] == "preview_error"]
+                self.assertEqual(len(errors), int(mode in ("missing", "empty", "invalid")))
+                self.assertEqual(events[-1]["phase"], "done")
+                np.testing.assert_array_equal(np.load(directory / "frames.npy"), final)
+                path = directory / "preview-1.npy"
+                if mode in ("native", "single"):
+                    self.assertTrue(opened[0].startswith(job["options"][0] + ":fps="))
+                    np.testing.assert_array_equal(np.load(path), rgb[[0] if mode == "single" else [0, 3, 6]])
+                else:
+                    self.assertFalse(path.exists())
+                if mode in ("missing", "disabled", "invalid"):
+                    self.assertEqual(opened[-1], "preview=off")
+                    if api.get_preview_frames is not None:
+                        api.get_preview_frames.assert_not_called()
 
 
 class SamplingTests(unittest.TestCase):
@@ -404,7 +457,7 @@ class RuntimeTests(unittest.TestCase):
             tokenizer.mkdir(parents=True)
             for filename in ("vocab.json", "merges.txt"):
                 (tokenizer / filename).touch()
-            for version in ("0.5.5", "0.5.6", "0.5.7", "0.5.12", "0.5.16", "0.5.19", "0.5.20", "0.5.21"):
+            for version in ("0.5.5", "0.5.6", "0.5.7", "0.5.12", "0.5.16", "0.5.19", "0.5.20", "0.5.21", "0.5.22"):
                 with self.subTest(version=version):
                     cli = CompletedProcess([], 0, f"sfumato tela {version} (abi v5)\n", "")
                     native = CompletedProcess([], 0, "5\n", "")
@@ -536,9 +589,14 @@ class NativeWorkerTests(unittest.TestCase):
         return lib
 
     def test_dual_prefix_abi_binding_and_utf8_option_encoding(self):
-        abi_new, api_new = native_worker.bind_api(self._mock_lib("tela"))
+        lib = self._mock_lib("tela")
+        lib.tela_get_preview_frames = MagicMock()
+        abi_new, api_new = native_worker.bind_api(lib)
+        self.assertEqual(len(api_new.get_preview_frames.argtypes), 6)
+        self.assertIs(api_new.get_preview_frames.argtypes[1], c.POINTER(native_worker.RGB))
         self.assertEqual((abi_new, api_new.prefix, api_new.utf8_paths), (5, "tela", True))
         abi_old, api_old = native_worker.bind_api(self._mock_lib("h3"))
+        self.assertIsNone(api_old.get_preview_frames)
         self.assertEqual((abi_old, api_old.prefix, api_old.utf8_paths), (5, "h3", False))
         with self.assertRaisesRegex(RuntimeError, "tela_abi_version"):
             native_worker.bind_api(object())

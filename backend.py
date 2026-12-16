@@ -19,9 +19,8 @@ import numpy as np
 from PIL import Image
 import torch
 
-from comfy import latent_formats, model_management, sd, system_memory, utils
+from comfy import model_management, system_memory, utils
 import folder_paths
-import latent_preview
 
 from . import video_io
 from .runtime import WORKER, doctor
@@ -560,97 +559,48 @@ def write_media(directory, frames, mode, pictures, videos, audios, first, last,
     return refs, guides, audio_refs, options
 
 
+_TAEH3_SOURCES = ("vae_approx", "vae")
+_TAEH3_INT8 = "taeh3_decoder_int8.safetensors"
+
+
+def taeh3_choices():
+    return [name for name in _scan_safetensors(_TAEH3_SOURCES) if "taeh3" in Path(name).name.lower()]
+
+
+def taeh3_path(name):
+    choices = taeh3_choices()
+    if name == "auto":
+        name = next((item for wanted in (_TAEH3_INT8, "taeh3.safetensors", "taeh3_decoder.safetensors")
+                     for item in choices if Path(item).name.lower() == wanted), None)
+    elif name not in choices:
+        raise ValueError("The selected TAEH3 decoder is unavailable. Select a local TAEH3 safetensors file or auto.")
+    return _resolve_safetensors(name, _TAEH3_SOURCES,
+                                f"Native TAEH3 needs {_TAEH3_INT8} in models/vae_approx or a selected TAEH3 model.")
+
+
 class PreviewEncoder:
     max_snapshot_bytes = 4 * 1024 * 1024
-    def __init__(self, preview_method="auto", max_resolution=1024, jpeg_quality=80, taeh3_model="auto", preview_frames=16, device=None):
-        self.method = preview_method
-        self.active_method = preview_method
-        self.taeh3_model = taeh3_model or "auto"
-        self.preview_frames = max(1, int(preview_frames or 16))
-        self.max_resolution = max(128, int(max_resolution or 1024))
-        self.jpeg_quality = max(30, min(100, int(jpeg_quality or 80)))
-        self.device = device if device is not None else torch.device("cpu")
-        self.decoder = None
-        self.taeh3_vae = None
 
-    def _find_taeh3(self):
-        if self.taeh3_model and self.taeh3_model != "auto":
-            path = folder_paths.get_full_path("vae_approx", self.taeh3_model)
-            if not path:
-                raise ValueError(f"{self.taeh3_model} was not found in models/vae_approx.")
-            return path
-        for filename in ("taeh3.safetensors", "taeh3_decoder.safetensors"):
-            path = folder_paths.get_full_path("vae_approx", filename)
-            if path:
-                return path
-        for item in folder_paths.get_filename_list("vae_approx"):
-            lower = item.lower()
-            if "taeh3" in lower and lower.endswith((".safetensors", ".pth", ".pt")):
-                path = folder_paths.get_full_path("vae_approx", item)
-                if path:
-                    return path
-        return None
+    def __init__(self, max_resolution=1024, jpeg_quality=80):
+        self.max_resolution = max(128, min(2048, int(max_resolution)))
+        self.jpeg_quality = max(30, min(100, int(jpeg_quality)))
 
-    def _resize_frame(self, img):
-        w, h = img.size
-        longest = max(w, h)
-        if longest > self.max_resolution:
-            img.thumbnail((self.max_resolution, self.max_resolution), Image.Resampling.LANCZOS)
-        return img
-
-    def encode(self, samples):
-        if self.decoder is None and self.taeh3_vae is None:
-            fmt = latent_formats.MiniMaxH3Video()
-            taeh3_path = self._find_taeh3() if self.method in ("auto", "taeh3") else None
-            if self.method == "taeh3" and not taeh3_path:
-                raise ValueError("No TAEH3 model found in models/vae_approx. Select one in TAEH3 Model.")
-            if taeh3_path:
-                model = sd.VAE(utils.load_torch_file(taeh3_path), device=self.device)
-                model.throw_exception_if_invalid()
-                if not getattr(model.first_stage_model, "is_h3", False):
-                    raise ValueError("Select a MiniMax H3 TAEH3 decoder in TAEH3 Model.")
-                model.first_stage_model.show_progress_bar = False
-                self.taeh3_vae = model
-                self.active_method = "taeh3"
-            else:
-                self.decoder = latent_preview.Latent2RGBPreviewer(fmt.latent_rgb_factors, fmt.latent_rgb_factors_bias)
-                self.active_method = "latent_rgb"
+    def encode(self, rgb):
         frames = []
         size = 0
-        with torch.inference_mode():
-            latent_seq = torch.from_numpy(samples)  # (T, C, H, W)
-            if self.taeh3_vae is not None:
-                if self.preview_frames == 1:
-                    latent_seq = latent_seq[:1]
-                else:
-                    # Each H3 latent frame decodes to ~3.4 video frames; keep just enough latent frames to span the clip.
-                    max_latent = max(2, (self.preview_frames + 2) // 3)
-                    if len(latent_seq) > max_latent:
-                        latent_idx = np.linspace(0, len(latent_seq) - 1, max_latent).round().astype(int)
-                        latent_seq = latent_seq[latent_idx]
-                batch = latent_seq.unsqueeze(0).transpose(1, 2).to(self.device)  # (1, C, T, H, W)
-                source = self.taeh3_vae.decode(batch)[0].cpu()  # (T_out, H_out, W_out, 3)
-            else:
-                source = latent_seq
-            if not len(source):
-                raise ValueError("The preview decoder returned no video frames.")
-            indices = np.linspace(0, len(source) - 1, min(self.preview_frames, len(source))).round().astype(int)
-            for index in indices:
-                frame = source[index]
-                if self.taeh3_vae is not None:
-                    image = latent_preview.preview_to_image(frame, do_scale=False)
-                else:
-                    image = self.decoder.decode_latent_to_preview(frame[None, :, None])
-                with BytesIO() as stream:
-                    self._resize_frame(image).save(stream, format="JPEG", quality=self.jpeg_quality)
-                    encoded = "data:image/jpeg;base64," + base64.b64encode(stream.getvalue()).decode("ascii")
-                    if size + len(encoded) > self.max_snapshot_bytes:
-                        break
-                    frames.append(encoded)
-                    size += len(encoded)
+        for frame in rgb:
+            image = Image.fromarray(frame)
+            image.thumbnail((self.max_resolution, self.max_resolution), Image.Resampling.LANCZOS)
+            with BytesIO() as stream:
+                image.save(stream, format="JPEG", quality=self.jpeg_quality)
+                encoded = "data:image/jpeg;base64," + base64.b64encode(stream.getvalue()).decode("ascii")
+            if size + len(encoded) > self.max_snapshot_bytes:
+                break
+            frames.append(encoded)
+            size += len(encoded)
         if not frames:
             raise ValueError("Preview exceeds the size limit. Lower Max Resolution or JPEG Quality.")
-        return {"frames": frames, "decoder": self.active_method}
+        return {"frames": frames, "decoder": "taeh3"}
 
 
 def _stop(process):
@@ -682,6 +632,17 @@ def _tail(path, limit=24000):
     with path.open("rb") as log:
         log.seek(max(0, path.stat().st_size - limit))
         return log.read().decode("utf-8", errors="replace")
+
+
+def _low_step_warning(path):
+    # Tela decides whether the checkpoint, LoRAs and effective schedule warrant a warning.
+    with path.open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            if "with no LoRA can produce under-denoised video and quiet audio" in line:
+                match = re.search(r"\brunning \d+ steps on .+", line)
+                if match:
+                    return match.group().strip()
+    return None
 
 
 def _events(stream):
@@ -736,6 +697,8 @@ def run_group(workdir, engine, settings, plan, report, *, retry, reserve, **prev
                 if kind == "VRAM":
                     value = max(plan.gpu_mib, value - 512)
                 opt = f"vram-budget={value}mb"
+            elif opt.startswith("preview="):
+                opt = "preview=off"
             elif opt.startswith("ram-budget="):
                 value = min(int(opt.split("=")[1][:-2]), ram)
                 if kind == "RAM":
@@ -759,8 +722,7 @@ def run_group(workdir, engine, settings, plan, report, *, retry, reserve, **prev
     return dict(result, retried=kind)
 
 
-def run_worker(directory, runtime, job, plan, report, preview_method="auto",
-               preview_max_resolution=768, preview_jpeg_quality=80, preview_taeh3_model="auto"):
+def run_worker(directory, runtime, job, plan, report, preview_max_resolution=1024, preview_jpeg_quality=80):
     config = directory / "job.json"
     config.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
     log_path = directory / "tela.log"
@@ -768,13 +730,20 @@ def run_worker(directory, runtime, job, plan, report, preview_method="auto",
     event_path.touch()
     preview_pool = None
     if job["preview_frames"]:
-        previewer = PreviewEncoder(preview_method, preview_max_resolution, preview_jpeg_quality,
-                                   preview_taeh3_model, job["preview_frames"])
+        previewer = PreviewEncoder(preview_max_resolution, preview_jpeg_quality)
         preview_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tela-preview")
     preview_future = None
     preview_meta = None
     pending_preview = None
     preview_enabled = preview_pool is not None
+    check_warning = not job.get("relayvsr") and not job.get("dub")
+
+    def report_low_steps():
+        nonlocal check_warning
+        if check_warning and (warning := _low_step_warning(log_path)):
+            report({"phase": "warning", "message": warning, "code": "low_step_no_lora"})
+            check_warning = False
+
     done = None
     # Device-wide free memory includes the native worker, unlike PyTorch's
     # allocator counters. Poll sparingly and never fail a render on telemetry.
@@ -837,6 +806,7 @@ def run_worker(directory, runtime, job, plan, report, preview_method="auto",
                         elif phase == "upscale":
                             bar.update_absolute(event["completed"], event["total"])
                         elif phase == "sample":
+                            report_low_steps()
                             if plan is not None:
                                 _verify_windows(log_path, plan)
                             bar.update_absolute(0, max(1, event["total"]))
@@ -876,6 +846,7 @@ def run_worker(directory, runtime, job, plan, report, preview_method="auto",
             if reason:
                 raise WorkerMemoryError(reason, last)
             raise RuntimeError(f"Tela worker exited with code {process.returncode}: {last or 'No result was returned.'}")
+        report_low_steps()  # Also handle buffered logs and workers without a sample event.
         if not job.get("relayvsr") and not job.get("dub") and plan is not None:
             _verify_windows(log_path, plan, require_report=len(plan.windows) > 1)
     finally:

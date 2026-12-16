@@ -13,7 +13,7 @@
       ],
       "size": [
         460,
-        450
+        570
       ],
       "flags": {},
       "order": 0,
@@ -23,7 +23,7 @@
       "title": "04 · Guide / 使用说明",
       "properties": {},
       "widgets_values": [
-        "【04 · 多模态参考 + LoRA + Dial 风格引导（Ref2VA）】\n1. 引用语法：在 Tela Window 提示词输入 @ 可弹出菜单插入 @{全局图像 1}、@{全局视频 1}、@{全局音频 1}。\n2. Mentioned 过滤：默认仅提交提示词里引用的素材以节省显存；若只参考氛围/布光，可将其写入 Prompt-Only Refs。\n3. 低显存 `:branch` LoRA（0.5.21+）：已设 Refiner Residency=host，将文本 Refiner 放系统内存释放 ~1.5 GiB 显存。\n4. 模型：选择 Ref2VA 权重，并在 LoRA/Dial 节点勾选本机已有文件。\n\n---\n[04 · Multimodal References + LoRA + Dials (Ref2VA)]\n1. Prompt tags: Type @ in Tela Window to pick @{全局图像 1}, @{全局视频 1}, @{全局音频 1} (or native <Picture 1>/<Video 1>/<Audio 1>).\n2. Reference Selection=mentioned: Only cited refs are sent to Tela. Put mood/lighting-only refs in Prompt-Only Refs to skip VAE encoding.\n3. Tight VRAM with :branch LoRAs (0.5.21+): Refiner Residency=host keeps ~1.5 GiB in system RAM to free GPU VRAM.\n4. Models: Select a Ref2VA checkpoint and toggle your local LoRA / Dial files."
+        "【04 · 多模态参考 + LoRA + Dial 风格引导（Ref2VA）】\n1. 引用语法：在 Tela Window 提示词输入 @ 可弹出菜单插入 @{全局图像 1}、@{全局视频 1}、@{全局音频 1}。\n2. Mentioned 过滤：默认仅提交提示词里引用的素材以节省显存；若只参考氛围/布光，可将其写入 Prompt-Only Refs。\n3. 低显存 `:branch` LoRA（0.5.21+）：已设 Refiner Residency=host，将文本 Refiner 放系统内存释放 ~1.5 GiB 显存。\n4. 模型：选择 Ref2VA 权重，并在 LoRA/Dial 节点勾选本机已有文件。\n原生预览需 Tela 0.5.22+ 和 models/vae_approx/taeh3_decoder_int8.safetensors。\n\n---\n[04 · Multimodal References + LoRA + Dials (Ref2VA)]\n1. Prompt tags: Type @ in Tela Window to pick @{全局图像 1}, @{全局视频 1}, @{全局音频 1} (or native <Picture 1>/<Video 1>/<Audio 1>).\n2. Reference Selection=mentioned: Only cited refs are sent to Tela. Put mood/lighting-only refs in Prompt-Only Refs to skip VAE encoding.\n3. Tight VRAM with :branch LoRAs (0.5.21+): Refiner Residency=host keeps ~1.5 GiB in system RAM to free GPU VRAM.\n4. Models: Select a Ref2VA checkpoint and toggle your local LoRA / Dial files.\nNative preview requires Tela 0.5.22+ and models/vae_approx/taeh3_decoder_int8.safetensors."
       ],
       "color": "#233",
       "bgcolor": "#2a3441"
@@ -33,7 +33,7 @@
       "type": "LoadImage",
       "pos": [
         40,
-        530
+        650
       ],
       "size": [
         310,
@@ -71,7 +71,7 @@
       "type": "LoadVideo",
       "pos": [
         40,
-        870
+        990
       ],
       "size": [
         310,
@@ -103,7 +103,7 @@
       "type": "LoadAudio",
       "pos": [
         40,
-        1130
+        1250
       ],
       "size": [
         310,
@@ -513,8 +513,8 @@
         320
       ],
       "size": [
-        340,
-        250
+        440,
+        560
       ],
       "flags": {},
       "order": 10,
@@ -533,7 +533,6 @@
       },
       "widgets_values": [
         "auto",
-        "auto",
         16,
         8,
         1024,
@@ -546,11 +545,11 @@
       "type": "ComfyTelaStatus",
       "pos": [
         1520,
-        610
+        940
       ],
       "size": [
-        340,
-        170
+        440,
+        340
       ],
       "flags": {},
       "order": 11,
@@ -663,7 +662,7 @@
       "title": "Multimodal Refs / 多模态参考素材",
       "bounding": [
         20,
-        490,
+        610,
         350,
         810
       ],
@@ -690,8 +689,8 @@
       "bounding": [
         1010,
         100,
-        870,
-        700
+        970,
+        1200
       ],
       "color": "#2f6f4e",
       "font_size": 24,

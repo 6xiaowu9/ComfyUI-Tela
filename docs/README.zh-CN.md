@@ -2,7 +2,7 @@
 
 [English](https://github.com/6xiaowu9/ComfyUI-Tela/blob/main/README.md)
 
-`Tela H3 Sampler` 使用官方 Tela 引擎生成 MiniMax H3 视频与音频，默认引擎为 **Tela 0.5.21**。已安装的 Tela 稳定版本如果在 `>=0.5.5, <0.6.0` 范围内，并通过 ABI 5 和数据结构校验，也可使用（同时兼容 `0.5.20+` 的 `libtela`/`tela_*` 与 `0.5.5–0.5.19` 的 `libh3`/`h3_*`）。`0.5.21+` 还支持直接加载未裁剪的 Comfy-Org H3 权重（加载期自动投影 AdaLN，ControlNet 仍需裁剪版权重）。采样器依赖近期支持 MiniMax H3 和 V3 自定义节点的 ComfyUI，运行平台为带 NVIDIA CUDA 的 Windows x64 或 Linux x86_64（`0.5.20+` 起支持 Turing `sm_75` 及以上架构）。
+`Tela H3 Sampler` 使用官方 Tela 引擎生成 MiniMax H3 视频与音频，默认引擎为 **Tela 0.5.22**。已安装的 Tela 稳定版本如果在 `>=0.5.5, <0.6.0` 范围内，并通过 ABI 5 和数据结构校验，也可使用（同时兼容 `0.5.20+` 的 `libtela`/`tela_*` 与 `0.5.5–0.5.19` 的 `libh3`/`h3_*`）。`0.5.21+` 还支持直接加载未裁剪的 Comfy-Org H3 权重（加载期自动投影 AdaLN，ControlNet 仍需裁剪版权重）。采样器依赖近期支持 MiniMax H3 和 V3 自定义节点的 ComfyUI，运行平台为带 NVIDIA CUDA 的 Windows x64 或 Linux x86_64（`0.5.20+` 起支持 Turing `sm_75` 及以上架构）。
 
 ## 安装与接线
 
@@ -10,6 +10,10 @@
 2. 添加 **Tela Engine Manager**。节点会通过 `nvidia-smi` 检测宿主机驱动 CUDA 版本并显示选包依据（驱动 CUDA 13.0+ 默认选择 `cu134`，否则选择 `cu128`；可在节点下拉框手动切换，或通过 `TELA_CUDA=cu134|cu128` 锁定）。点击 **Refresh Versions** 查询官方最新稳定版，选择兼容版本后点击 **Install & Switch** 开始下载，支持进度、速率显示以及 **Pause / Resume**（基于 HTTP Range 断点续传）和 **Cancel / Discard Partial**。如需加载本地官方压缩包（`.zip`、`.tar.gz`、`.tgz`），可直接点击 **Import Local .zip / .tar.gz** 或拖拽文件导入（如需禁用可在服务端设置 `TELA_ALLOW_ENGINE_UPLOAD=0`）。在本机 `localhost` / `127.0.0.1` 访问时，也可点击 **Browse…** 或粘贴绝对路径加载压缩包、安装目录或 `bin/tela.exe`（Linux 为 `bin/tela`）。
 3. 将 H3 checkpoint、文本编码器、视频 VAE 和音频 VAE 放到 ComfyUI 对应的模型目录并在节点上选中。视频 VAE 需要为 Tela 支持的视频生成 VAE；参考条件需要编码器权重，官方 INT8 ConvRot Video VAE 自带。
 4. 在采样器设置 **Width** 和 **Height**。在 **Tela Window** 填写提示词和 **Length**，接到采样器的 **Windows**，再按需要接入媒体。将 `Images` 和 `Audio` 接到 `Create Video`，帧率设为 24 fps，再接 `Save Video`。将采样器的 **Render Info** 输出接到 **Tela Render Info**（`ComfyTelaStatus`）可独立查看实时状态、显存/内存/磁盘估算、窗口切分表与警告信息，节点同时支持一键复制并向下游输出 `JSON` 字符串。
+
+**原生实时预览**　使用 Tela 0.5.22 或更高版本，将 [TAEH3 INT8 解码器](https://huggingface.co/sfumato-ai/TAEH3/resolve/main/taeh3_decoder_int8.safetensors)（约 9.9 MB）保存到 `models/vae_approx/taeh3_decoder_int8.safetensors`，刷新模型列表并连接 **Tela Live Preview**。缺少兼容引擎或模型时仍可生成视频，预览节点会提示原因。
+
+**低步数警告**　用基础模型跑 10 步及以下时，Tela 0.5.22+ 可能提示去噪不足或音量偏低。**Tela Render Info** 和 JSON 的 `warnings` 会保留引擎提示，同一任务内去重。
 
 **高级覆盖节点（`Tela Advanced Options`）**　主节点 `Tela H3 Sampler` 保留模型、分辨率、窗口、`attention`、`scheduler`、`ref_image_size`、`execution_mode`、`group_size`、`continuation`（支持 `overlap_video`、`0.5.21+` 原生硬锁 `extend`、`anchor`、`independent`）、`return_latent`、`archive_latents`、种子/步数、固定音轨、`Legacy Sampler`、自定义 `sigmas` 及媒体/效果接线（含 `0.5.21+` **Tela Guidance** 可组合引导与跳层引导）；仅需覆盖默认值时挂载 **Tela Advanced Options**（`ComfyTelaAdvancedOptions`）到 `Advanced Options`：`native_sampler`（默认 `euler`）、`window_count`（默认 `match_inputs`）、`reference_selection`（默认 `mentioned`）、`audio_mode`（默认 `generate`）、`output_mode`（默认 `auto`）、显存/内存预算与预留（预留默认 `0`）、`cfg`、仅连线输入 `negative_prompt`、`video_shift`、`audio_shift`、`swiglu_quant`（默认 `false`）、`spark_reblock_reuse`、`refiner_residency`（`auto` / `host`，`0.5.21+`）、`cuda_graph`（`off` / `auto` / `on`，`0.5.21+`）、`plato_key`、`keyframe_until`、`prompt_only_refs`、`use_guide_audio`、`audio_lock_window`、`resume_groups`、`retry_group_oom`。
 

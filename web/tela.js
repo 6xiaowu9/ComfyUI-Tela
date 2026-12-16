@@ -1331,7 +1331,7 @@ function attachPreview(node) {
         if (label) status.textContent = status.title = label;
         if (decoder) {
             decoderBadge.hidden = false;
-            decoderBadge.textContent = decoder === "taeh3" ? "TAEH3" : "Latent2RGB";
+            decoderBadge.textContent = "Native TAEH3";
         }
     };
 
@@ -1358,9 +1358,8 @@ function attachPreview(node) {
         const snap = viewer.snapshots[clamped];
         viewer.selectedStep = Number.isFinite(snap?.completed) ? snap.completed - 1 : null;
         const windowLabel = snap.joint ? " · Joint" : snap.window ? ` · Window ${snap.window}/${snap.windows}` : "";
-        const stepLabel = snap.final ? "Final latent"
-            : snap.step && snap.steps ? `Step ${snap.step}/${snap.steps}${windowLabel}`
-                : `Preview ${clamped + 1}/${viewer.snapshots.length}`;
+        const stepLabel = snap.step && snap.steps ? `Step ${snap.step}/${snap.steps}${windowLabel}`
+            : `Preview ${clamped + 1}/${viewer.snapshots.length}`;
         viewer.setMeta(snap?.decoder, stepLabel);
         playPreview(node, viewer, snap, keepTime ? null : 0);
         viewer.syncControls();
@@ -1706,6 +1705,7 @@ function updateViewers(event) {
             showTiming(viewer, event);
         } else if (viewer.run === event.run && ["error", "cancelled", "preview_error"].includes(event.phase)) {
             viewer.setMeta(null, event.message || "Sampling cancelled");
+            if (!viewer.snapshots.length && event.message) viewer.placeholder.textContent = event.message;
         }
     }
 }
@@ -3241,6 +3241,15 @@ app.registerExtension({
             return;
         }
         if (info.name === previewId) {
+            const configure = type.prototype.configure;
+            type.prototype.configure = function (data) {
+                // Older workflows stored a decoder selector before the TAEH3 model.
+                const values = data.widgets_values;
+                if (Array.isArray(values) && typeof values[1] === "string" && values.length >= 7) {
+                    data = { ...data, widgets_values: values.slice(1) };
+                }
+                return configure.call(this, data);
+            };
             const previous = type.prototype.onExecuted;
             type.prototype.onExecuted = function (message) {
                 const result = previous?.apply(this, arguments);
@@ -3272,7 +3281,7 @@ app.registerExtension({
                         viewer.decoderBadge.hidden = true;
                         viewer.frameCounter.textContent = "—";
                         viewer.placeholder.hidden = false;
-                        viewer.placeholder.textContent = "No preview frames";
+                        viewer.placeholder.textContent = preview.error || "No preview frames";
                         viewer.syncControls();
                     }
                     if (preview.error) viewer.setMeta(null, preview.error);

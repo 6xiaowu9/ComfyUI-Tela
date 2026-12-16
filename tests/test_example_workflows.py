@@ -4,7 +4,10 @@ from pathlib import Path
 import re
 import unittest
 
-from tests.test_modular_nodes import _load_package, _restore_modules
+if __package__:
+    from .test_modular_nodes import _load_package, _restore_modules
+else:
+    from test_modular_nodes import _load_package, _restore_modules
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -83,6 +86,12 @@ class ExampleWorkflowTests(unittest.TestCase):
                     self.assertRegex(text, r"[\u4e00-\u9fff]", f"{wf_path.name} Note missing Chinese documentation")
                     self.assertRegex(text, r"[A-Za-z]{4,}", f"{wf_path.name} Note missing English documentation")
                     self.assertIn("---", text, f"{wf_path.name} Note missing CN/EN separator")
+
+                if any(n["type"] == "ComfyTelaPreview" for n in nodes):
+                    guide = notes[0]["widgets_values"][0]
+                    for language in guide.split("---", 1):
+                        self.assertIn("0.5.22", language)
+                        self.assertIn("models/vae_approx/taeh3_decoder_int8.safetensors", language)
 
                 # Verify graph links integrity.
                 seen_links = set()

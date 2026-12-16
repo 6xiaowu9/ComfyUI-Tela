@@ -2,3 +2,4 @@ tests/
 .github/
 TelaH3-出片.json
 .DS_Store
+docs/*_PLAN*.md

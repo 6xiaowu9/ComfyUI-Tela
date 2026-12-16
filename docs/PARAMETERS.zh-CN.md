@@ -252,13 +252,15 @@
 
 ## Tela Live Preview
 
-将采样器的 **Live Preview** 接到该节点。**Preview Frames** 控制每个采样步最多显示多少帧，范围为 1–120，默认 16。设为 1 时只显示首帧。TAEH3 从解码后的画面均匀取帧，Latent2RGB 从 latent 序列均匀取帧。可用帧数不足时，显示实际帧数。
+将采样器的 **Live Preview** 接到该节点。预览只使用 Tela 0.5.22+ 的原生 TAEH3。将 [约 9.9 MB 的 INT8 解码器](https://huggingface.co/sfumato-ai/TAEH3/resolve/main/taeh3_decoder_int8.safetensors) 保存到 `models/vae_approx/taeh3_decoder_int8.safetensors`，刷新模型列表。**TAEH3 Model** 设为 `auto` 时在 `vae_approx` 和 `vae` 目录优先查找这个文件，也可手动选择本地 TAEH3 safetensors。插件不会自动下载预览模型。
 
-采样时，每个提供预览 latent 的步骤都会捕获快照。解码忙时，只保留最新一张待解码快照。历史记录保留最近 8 次解码预览，每次最多 4 MiB 的编码画面。
+**Preview Frames** 控制每步最多显示的帧数（1–120，默认 16），设为 1 只显示首帧。引擎按片段长度和帧数上限调整解码帧率。**Max Resolution** 与 **JPEG Quality** 控制传给前端的图像。编码繁忙时只保留最新的待处理快照，历史记录保留最近 8 次预览，每次上限 4 MiB。
 
-**Preview FPS** 默认 8，**Loop** 默认开启。拖动画面上的进度条可定位到某帧，下方的滑块和耗时图可回看已捕获的采样步，点击 **LIVE** 回到最新一步。修改预览设置后，如果 ComfyUI 复用了采样器缓存，预览节点会对最终 latent 应用新设置。
+**Preview FPS**（默认 8）和 **Loop**（默认开启）控制播放。拖动画面滑块定位帧，通过采样步滑块或耗时图回看历史，点击 **LIVE** 返回最新一步。修改模型、帧数或图像设置后需重新执行采样器。缓存的最终 latent 不用于预览。没有兼容引擎、模型或原生帧时，节点提示原因，生成继续。断开预览节点即可关闭预览。
 
 ## Tela Render Info
+
+当 Tela 0.5.22+ 检测到基础模型在低步数下未使用有效 LoRA，可能出现去噪不足或音量偏低时，Render Info 会显示引擎警告并写入 JSON 的 `warnings`。同一任务内相同提示只显示一次，采样参数保持不变。
 
 独立的状态与计划展示节点（`ComfyTelaStatus`，输出节点）。将 `Tela H3 Sampler` 的 **Render Info** 输出（槽位 `5`，`TELA_STATUS`）接到该节点的 **Render Info** 输入口即可。
 

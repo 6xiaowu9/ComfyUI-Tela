@@ -4,6 +4,10 @@ Drag and drop any `.json` file below onto the ComfyUI canvas, or open **Browse T
 
 直接将下方任意 `.json` 文件拖入 ComfyUI 画布，或在 ComfyUI 内打开 **模板浏览 → ComfyUI-Tela** 即可一键加载。每份工作流均内置 **中英文双语 Note 说明卡片**，标明了所需模型、关键参数与调优建议。
 
+Workflows 01–05 use native TAEH3 preview with Tela 0.5.22+ and `models/vae_approx/taeh3_decoder_int8.safetensors`. The minimum versions below apply to generation.
+
+工作流 01–05 的原生 TAEH3 预览需要 Tela 0.5.22+ 和 `models/vae_approx/taeh3_decoder_int8.safetensors`。下表标注的是生成所需的最低版本。
+
 | Workflow | Scenario / 场景 | Min Tela | Highlights / 亮点 |
 | --- | --- | --- | --- |
 | [01_t2va_basic.json](01_t2va_basic.json) | Basic T2VA / 基础文生音视频 | `0.5.20+` | `Tela Engine Manager`, streaming `SaveVideo`, `Tela Live Preview`, `Tela Render Info` / 含引擎管理、流式直出、实时预览与状态监控 |

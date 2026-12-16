@@ -94,7 +94,7 @@ class BackendTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("test_tela.backend", root / "backend.py")
         cls.backend = importlib.util.module_from_spec(spec)
         mocked = {"test_tela": ModuleType("test_tela"), "test_tela.runtime": runtime,
-                  "test_tela.sampling": sampling, "latent_preview": MagicMock(), "comfy": MagicMock()}
+                  "test_tela.sampling": sampling, "test_tela.video_io": video_io, "comfy": MagicMock()}
         with patch.dict(sys.modules, mocked):
             spec.loader.exec_module(cls.backend)
         cls.backend.system_memory.virtual_memory_available.return_value = 32000 * sampling.MIB
@@ -148,6 +148,47 @@ class BackendTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 b.relay_path("../model.safetensors", "x4")
 
+    def test_native_rgb_to_jpeg(self):
+        import base64
+        from io import BytesIO
+        from PIL import Image
+
+        frames = np.full((2, 128, 256, 3), (220, 10, 50), dtype=np.uint8)
+        snapshot = self.backend.PreviewEncoder(max_resolution=128).encode(frames)
+        self.assertEqual(snapshot["decoder"], "taeh3")
+        self.assertEqual(len(snapshot["frames"]), 2)
+        with Image.open(BytesIO(base64.b64decode(snapshot["frames"][0].split(",")[1]))) as image:
+            self.assertEqual(image.size, (128, 64))
+            self.assertEqual(image.format, "JPEG")
+            self.assertGreater(image.getpixel((0, 0))[0], 200)
+
+    def test_native_low_step_warning_is_forwarded_once(self):
+        b = self.backend
+        message = ("running 6 steps on 基础.safetensors with no LoRA can produce under-denoised video "
+                   "and quiet audio; pair with a turbo/distilled LoRA (or --dwd-adapter / FastH3-Omni), "
+                   "or raise --steps to 20-30 with --cfg.")
+        for label, log, sampling in (
+            ("base", f"[warn] {message}\n[warn] {message}\n", True),
+            ("custom sigmas", f"[warn] {message}\n", False),
+            ("turbo", "running 6 steps on turbo.safetensors\n", True),
+            ("LoRA", "loaded LoRA at strength 1.0\n", True),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                events = []
+
+                def launch(*args, stdout, **kwargs):
+                    stdout.write(log.encode())
+                    stdout.flush()
+                    sample = '{"phase":"sample","total":6}\n' if sampling else ""
+                    (root / "events.ndjson").write_text(sample + '{"phase":"done","timings_match":true}\n')
+                    return MagicMock(returncode=0)
+
+                with patch.object(b.subprocess, "Popen", side_effect=launch), patch.object(b, "_stop"):
+                    b.run_worker(root, MagicMock(), {"preview_frames": 0}, None, events.append)
+                warnings = [e["message"] for e in events if e["phase"] == "warning"]
+                self.assertEqual(warnings, [message] if message in log else [])
+
     def test_error_classifier(self):
         classify = self.backend.memory_failure
         self.assertEqual(classify("RuntimeError: GPU 0 (NVIDIA GPU) out of memory: 1 GiB free"), "VRAM")
@@ -158,7 +199,7 @@ class BackendTests(unittest.TestCase):
     def test_retry_is_bounded_and_preserves_requested_timeline(self):
         b = self.backend
         settings = dict(frames=158, seed=10, device=0, preview_frames=8,
-                        options=["vram-budget=8000mb", "ram-budget=12000mb", "window-frames=90"])
+                        options=["vram-budget=8000mb", "ram-budget=12000mb", "window-frames=90", "preview=/taeh3.safetensors"])
         failure = b.WorkerMemoryError("VRAM", "test")
         for second in (failure, {"completed": 5}):
             with tempfile.TemporaryDirectory() as root, patch.object(b, "run_worker", side_effect=[failure, second]) as run, \
@@ -171,7 +212,7 @@ class BackendTests(unittest.TestCase):
                     self.assertEqual(b.run_group(*args, retry=True, reserve=(512, 2048))["retried"], "VRAM")
                 self.assertEqual(run.call_count, 2)
                 self.assertEqual(run.call_args.args[2], dict(settings, preview_frames=0,
-                                 options=["vram-budget=7488mb", "ram-budget=12000mb", "window-frames=90"]))
+                                 options=["vram-budget=7488mb", "ram-budget=12000mb", "window-frames=90", "preview=off"]))
 
     def test_archive_uses_only_successful_retry(self):
         b = self.backend

@@ -252,13 +252,15 @@ PyAV decodes file-backed video in chunks. One worker reuses the model and stream
 
 ## Tela Live Preview
 
-Connect the sampler's **Live Preview** output to this node. **Preview Frames** sets the maximum frames per captured step (1–120, default 16). Set it to 1 for a still of the first frame. TAEH3 takes evenly spaced frames from the decoded clip, and Latent2RGB takes them from the latent sequence. Either mode uses fewer frames when the source is shorter than the limit.
+Connect the sampler’s **Live Preview** output to this node. Preview uses native TAEH3 exclusively and requires Tela 0.5.22+. Save the [9.9 MB INT8 decoder](https://huggingface.co/sfumato-ai/TAEH3/resolve/main/taeh3_decoder_int8.safetensors) as `models/vae_approx/taeh3_decoder_int8.safetensors` and refresh the model list. **TAEH3 Model** set to `auto` prefers this file in `vae_approx` or `vae`. You can also select a local TAEH3 safetensors file. The plugin does not download preview weights.
 
-Sampling captures a snapshot at each step when preview latents are available. While the decoder is busy, only the latest pending snapshot is kept for decoding. History retains the latest eight decoded previews, with up to 4 MiB of encoded frames each.
+**Preview Frames** caps the number of frames per step (1–120, default 16). Set it to 1 for the first frame. The engine adjusts the decode rate to the clip length and frame limit. **Max Resolution** and **JPEG Quality** control the images sent to the UI. While JPEG encoding is busy, only the latest pending snapshot is kept. History holds the last eight previews, up to 4 MiB each.
 
-**Preview FPS** defaults to 8 and **Loop** defaults to on. Drag the slider on the picture to seek to a frame. Use the step slider or click the timing chart to review a captured step, and click **LIVE** to follow the latest one. If you change the preview settings while ComfyUI reuses the sampler's cached result, the preview node applies them to the final latent.
+**Preview FPS** (default 8) and **Loop** (on by default) control playback. Drag the image slider to seek, review steps with the step slider or timing chart, and click **LIVE** to follow the latest step. Run the sampler again after changing the model, frame limit or image settings. Previews cannot be regenerated from cached final latents. If the engine, model or native frames are unavailable, the node displays a message and generation continues. Disconnect the preview node to disable preview.
 
 ## Tela Render Info
+
+When Tela 0.5.22+ warns that a low step count without an active LoRA may leave video under-denoised and audio quiet, Render Info displays the warning and includes it in the JSON `warnings` array. Identical messages appear once per run. Sampling settings stay unchanged.
 
 Dedicated display and status node (`ComfyTelaStatus`, output node). Connect `Tela H3 Sampler`'s **Render Info** output (slot `5`, `TELA_STATUS`) to this node's **Render Info** input.
 

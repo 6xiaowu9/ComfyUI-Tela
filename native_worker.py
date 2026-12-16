@@ -85,6 +85,7 @@ class NativeAPI:
         self.open_ex = getattr(library, f"{prefix}_open_ex")
         self.get_output_spec = getattr(library, f"{prefix}_get_output_spec")
         self.get_audio_latent = getattr(library, f"{prefix}_get_audio_latent", None)
+        self.get_preview_frames = getattr(library, f"{prefix}_get_preview_frames", None)
         self.render = getattr(library, f"{prefix}_render")
         self.set_progress = getattr(library, f"{prefix}_set_progress")
         self.error = getattr(library, f"{prefix}_error")
@@ -116,6 +117,10 @@ def bind_api(library):
         api.get_audio_latent.argtypes = [c.c_void_p, c.POINTER(PCM), c.POINTER(c.c_size_t),
                                         c.POINTER(c.c_int), c.POINTER(c.c_int)]
         api.get_audio_latent.restype = c.c_int
+    if api.get_preview_frames is not None:
+        api.get_preview_frames.argtypes = [c.c_void_p, c.POINTER(RGB), c.POINTER(c.c_int), c.POINTER(c.c_int),
+                                           c.POINTER(c.c_int), c.POINTER(c.c_float)]
+        api.get_preview_frames.restype = c.c_int
     api.render.argtypes = [c.c_void_p, c.POINTER(Inputs), c.POINTER(Outputs)]
     api.render.restype = c.c_int
     api.set_progress.argtypes = [c.c_void_p, CALLBACK, c.c_void_p]
@@ -199,56 +204,22 @@ def _inputs(job, np):
     return inputs, keep
 
 
-class PreviewCapture:
-    def __init__(self, np, directory, frames):
-        self.np = np
-        self.directory = directory
-        self.frames = frames
-        self.driver = None
-
-    def copy(self, event, seq):
-        if not self.frames or not event.denoised:
-            return False
-        t, h, w = event.video_t, event.video_h, event.video_w
-        if min(t, h, w) < 1 or event.latent_channels not in (0, 24):
-            return False
-        count = min(self.frames, t)
-        indices = self.np.linspace(0, t - 1, count).round().astype(int) if count < t else None
-        data = self.np.empty((24, count, h, w), dtype=self.np.float32)
-        if event.is_device:
-            self._device_copy(event, data, indices)
-        else:
-            view = self.np.ctypeslib.as_array(event.denoised, shape=(24 * t * h * w,)).reshape(24, t, h, w)
-            data[:] = view if indices is None else view[:, indices]
-        # The step event is written only after this step's snapshot is complete.
-        with (self.directory / f"preview-{seq}.npy").open("wb") as output:
-            self.np.save(output, data.transpose(1, 0, 2, 3), allow_pickle=False)
-        return True
-
-    def _device_copy(self, event, data, indices):
-        if self.driver is None:
-            self.driver = c.WinDLL("nvcuda.dll") if os.name == "nt" else c.CDLL("libcuda.so.1")
-            self.driver.cuStreamSynchronize.argtypes = [c.c_void_p]
-            self.driver.cuStreamSynchronize.restype = c.c_int
-            self.driver.cuMemcpyDtoH_v2.argtypes = [c.c_void_p, c.c_uint64, c.c_size_t]
-            self.driver.cuMemcpyDtoH_v2.restype = c.c_int
-        code = self.driver.cuStreamSynchronize(event.cuda_stream)
-        if code:
-            raise RuntimeError(f"CUDA stream synchronization failed ({code}).")
-        source = c.cast(event.denoised, c.c_void_p).value
-        plane = event.video_h * event.video_w * c.sizeof(c.c_float)
-        if indices is None:
-            code = self.driver.cuMemcpyDtoH_v2(data.ctypes.data, source, data.nbytes)
-            if code:
-                raise RuntimeError(f"CUDA preview read failed ({code}).")
-            return
-        for channel in range(24):
-            for offset, index in enumerate(indices):
-                src = source + (channel * event.video_t + int(index)) * plane
-                dst = data.ctypes.data + (channel * len(indices) + offset) * plane
-                code = self.driver.cuMemcpyDtoH_v2(dst, src, plane)
-                if code:
-                    raise RuntimeError(f"CUDA preview read failed ({code}).")
+def _capture_preview(api, engine, directory, seq, job, np):
+    # Engine-owned RGB24 expires at the next step. Finish the copy inside STEP_X0.
+    rgb, count, width, height = RGB(), c.c_int(), c.c_int(), c.c_int()
+    if api.get_preview_frames(engine, c.byref(rgb), c.byref(count), c.byref(width), c.byref(height), None):
+        raise RuntimeError(_native_error(api, engine))
+    if not rgb or not count.value:
+        return False
+    n, w, h = count.value, width.value, height.value
+    if not (0 < n <= job["frames"] and 0 < w <= job["width"] and 0 < h <= job["height"]):
+        raise ValueError("Tela returned invalid TAEH3 preview dimensions.")
+    limit = job["preview_frames"]
+    frames = np.ctypeslib.as_array(rgb, shape=(n, h, w, 3))
+    if n > limit:
+        frames = frames[np.linspace(0, n - 1, limit).round().astype(int)]
+    np.save(directory / f"preview-{seq}.npy", frames, allow_pickle=False)
+    return True
 
 
 def _audio_latent(api, engine, np):
@@ -414,10 +385,26 @@ def render(directory, job, api):
 
     relay = job.get("relayvsr", False)
     inputs, keep_alive = (None, None) if relay else _inputs(job, np)
-    options = (c.c_char_p * len(job["options"]))(*(
-        _native_option(value, utf8_paths=api.utf8_paths) for value in job["options"]
-    ))
-    capture = PreviewCapture(np, directory, job["preview_frames"])
+    preview_frames = job["preview_frames"]
+    captured = False
+    engine = None
+    options = list(job["options"])
+    preview_index = next((i for i, opt in enumerate(options) if opt.startswith("preview=")), None)
+    if preview_index is None or options[preview_index] == "preview=off":
+        preview_frames = 0
+    elif not preview_frames:
+        options[preview_index] = "preview=off"
+    elif api.get_preview_frames is not None:
+        # Ask Tela to limit temporal upsampling before transferring RGB to the host.
+        fps = min(24, max(1, 24 * preview_frames / job["frames"]))
+        options[preview_index] += f":fps={fps:g}"
+
+    def open_engine():
+        args = (c.c_char_p * len(options))(*(
+            _native_option(value, utf8_paths=api.utf8_paths) for value in options
+        ))
+        return api.open_ex(args, len(args), CALLBACK() if relay else progress, None)
+
     with (directory / "events.ndjson").open("w", encoding="utf-8", buffering=1) as events:
         def emit(data):
             events.write(json.dumps(data, allow_nan=False) + "\n")
@@ -428,7 +415,7 @@ def render(directory, job, api):
 
         @CALLBACK
         def progress(_context, pointer):
-            nonlocal callback_error
+            nonlocal callback_error, preview_frames, captured
             if not pointer:
                 return
             ev = pointer.contents
@@ -441,17 +428,29 @@ def render(directory, job, api):
                     step = {"phase": "step", "index": ev.step, "total": ev.steps,
                             "completed": len(times), "ms": ms}
                     try:
-                        if capture.frames and not (directory / "preview.disabled").exists():
-                            step["preview"] = capture.copy(ev, len(times))
-                    except (OSError, RuntimeError, ValueError) as error:
-                        capture.frames = 0
+                        if preview_frames and engine and not (directory / "preview.disabled").exists():
+                            step["preview"] = _capture_preview(api, engine, directory, len(times), job, np)
+                            captured |= step["preview"]
+                    except (OSError, RuntimeError, ValueError, MemoryError, OverflowError) as error:
+                        preview_frames = 0
                         emit({"phase": "preview_error", "message": str(error)})
                     emit(step)
             except Exception as error:
                 callback_error = str(error)
 
+        if preview_frames and api.get_preview_frames is None:
+            options[preview_index] = "preview=off"
+            preview_frames = 0
+            emit({"phase": "preview_error", "message": "Tela does not export tela_get_preview_frames. Install Tela 0.5.22+."})
         started = time.monotonic()
-        engine = api.open_ex(options, len(options), CALLBACK() if relay else progress, None)
+        engine = open_engine()
+        if not engine and preview_frames:
+            message = _native_error(api, None)
+            if "preview" in message.lower() or "taeh3" in message.lower():
+                emit({"phase": "preview_error", "message": message})
+                options[preview_index] = "preview=off"
+                preview_frames = 0
+                engine = open_engine()
         open_ms = round((time.monotonic() - started) * 1000)
         if not engine:
             raise RuntimeError(_native_error(api, None))
@@ -470,6 +469,8 @@ def render(directory, job, api):
                 raise RuntimeError(_native_error(api, engine))
             if callback_error:
                 raise RuntimeError(f"Tela callback transport failed: {callback_error}")
+            if preview_frames and not captured:
+                emit({"phase": "preview_error", "message": "Tela returned no native TAEH3 frames. Check the model and engine log."})
             native_times = [result.step_ms[i] for i in range(result.steps)] if result.step_ms else []
             timings_match = len(native_times) == len(times) and all(
                 observed is not None and math.isclose(observed, returned, abs_tol=0.1)

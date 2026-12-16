@@ -22,7 +22,7 @@ from urllib.request import Request, urlopen
 import zipfile
 
 
-VERSION = "0.5.21"
+VERSION = "0.5.22"
 ABI = 5
 MIN_PATCH = 5
 ROOT = Path(__file__).resolve().parent
@@ -30,12 +30,12 @@ WORKER = ROOT / "native_worker.py"
 INSTALL_DIR = ROOT / ".runtime"
 CONFIG_PATH = INSTALL_DIR / "config.json"
 RELEASES = {
-    "linux": ("tela-linux-x86_64-cu128.tar.gz", "6d3f4bfaaa75481b8471010152157d8f2f2cfeca147d4deee3f97a60175ad81f"),
-    "win32": ("tela-windows-x86_64-cu128.zip", "5070637e50f69696ae19f60f13c9c3c858047b8c7a573b9738405f701bc98f30"),
+    "linux": ("tela-linux-x86_64-cu128.tar.gz", "b3bcdfdaec08f4148c8a8e7e1228def7788dd4d0a893421bc4e14ba1d374ecc9"),
+    "win32": ("tela-windows-x86_64-cu128.zip", "d1a76a8dd03153e77204ad98838e58db03e4f537abde2073e8d00485f54ab1d5"),
 }
 RELEASES_CU134 = {
-    "linux": ("tela-linux-x86_64-cu134.tar.gz", "591026dd4b57363c82c85073b246552e227e4feb3cea05c5776965d9efb3e7ec"),
-    "win32": ("tela-windows-x86_64-cu134.zip", "44669d715816fa1e16beb6280f7038b1ba4117d0d5d1da2921e0be25feae996b"),
+    "linux": ("tela-linux-x86_64-cu134.tar.gz", "fbcdf164e011e9f9678e4fa904cd99042be86e6e94039c58c97a2872a6727886"),
+    "win32": ("tela-windows-x86_64-cu134.zip", "7de7cda1ccf16f6b56bc30c4e139a428a7bb791be1f83a6e863446692374efbc"),
 }
 VALID_CUDA_VARIANTS = ("cu128", "cu134")
 _DOWNLOAD_LOCK = Lock()

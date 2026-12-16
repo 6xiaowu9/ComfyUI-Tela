@@ -13,7 +13,7 @@
       ],
       "size": [
         460,
-        440
+        560
       ],
       "flags": {},
       "order": 0,
@@ -23,7 +23,7 @@
       "title": "02 · Guide / 使用说明",
       "properties": {},
       "widgets_values": [
-        "【02 · 基础模型高质量引导（CFG + Tela Guidance + SLG · 0.5.21+）】\n适用：无蒸馏 LoRA 的 25 步基础 H3 模型，用 0.5.21 新增的 --guidance 与 --slg 提升清晰度与构图稳定性。\n• Tela Advanced Options：CFG=4.5（--guidance 阶段需 CFG > 1.0），Video Shift=6.0 / Audio Shift=3.0，CUDA Graph=auto。\n• Tela Guidance：启用 zero-star + TCFG + norm=1.0，并开启 SLG 跳过 7..9 层（scale=2.5，range=0.1..0.5）。\n• 限制：CFG > 1.0、--guidance 与 --slg 均仅支持单窗口；--slg 不可与 ControlNet 同用。\n\n---\n[02 · Base H3 Quality Guidance (CFG + Tela Guidance + SLG · 0.5.21+)]\nBest for: Un-distilled 25-step base H3 checkpoints using Tela 0.5.21 composable --guidance and --slg.\n• Tela Advanced Options: CFG=4.5 (required > 1.0 for --guidance stages), Video Shift=6.0 / Audio Shift=3.0, CUDA Graph=auto.\n• Tela Guidance: zero-star + TCFG + norm=1.0, plus SLG skipping blocks 7..9 (scale=2.5, range=0.1..0.5). Try apg mode as an alternative.\n• Constraints: Single sampling window only (no multi-window / grouped); --slg cannot be combined with ControlNet."
+        "【02 · 基础模型高质量引导（CFG + Tela Guidance + SLG · 0.5.21+）】\n适用：无蒸馏 LoRA 的 25 步基础 H3 模型，用 0.5.21 新增的 --guidance 与 --slg 提升清晰度与构图稳定性。\n• Tela Advanced Options：CFG=4.5（--guidance 阶段需 CFG > 1.0），Video Shift=6.0 / Audio Shift=3.0，CUDA Graph=auto。\n• Tela Guidance：启用 zero-star + TCFG + norm=1.0，并开启 SLG 跳过 7..9 层（scale=2.5，range=0.1..0.5）。\n• 限制：CFG > 1.0、--guidance 与 --slg 均仅支持单窗口；--slg 不可与 ControlNet 同用。\n原生预览需 Tela 0.5.22+ 和 models/vae_approx/taeh3_decoder_int8.safetensors。\n\n---\n[02 · Base H3 Quality Guidance (CFG + Tela Guidance + SLG · 0.5.21+)]\nBest for: Un-distilled 25-step base H3 checkpoints using Tela 0.5.21 composable --guidance and --slg.\n• Tela Advanced Options: CFG=4.5 (required > 1.0 for --guidance stages), Video Shift=6.0 / Audio Shift=3.0, CUDA Graph=auto.\n• Tela Guidance: zero-star + TCFG + norm=1.0, plus SLG skipping blocks 7..9 (scale=2.5, range=0.1..0.5). Try apg mode as an alternative.\n• Constraints: Single sampling window only (no multi-window / grouped); --slg cannot be combined with ControlNet.\nNative preview requires Tela 0.5.22+ and models/vae_approx/taeh3_decoder_int8.safetensors."
       ],
       "color": "#233",
       "bgcolor": "#2a3441"
@@ -33,7 +33,7 @@
       "type": "ComfyTelaWindow",
       "pos": [
         40,
-        520
+        640
       ],
       "size": [
         460,
@@ -410,8 +410,8 @@
         360
       ],
       "size": [
-        340,
-        250
+        440,
+        560
       ],
       "flags": {},
       "order": 7,
@@ -430,7 +430,6 @@
       },
       "widgets_values": [
         "auto",
-        "auto",
         16,
         8,
         1024,
@@ -443,11 +442,11 @@
       "type": "ComfyTelaStatus",
       "pos": [
         1470,
-        650
+        980
       ],
       "size": [
-        340,
-        170
+        440,
+        340
       ],
       "flags": {},
       "order": 8,
@@ -550,8 +549,8 @@
       "bounding": [
         960,
         140,
-        870,
-        700
+        970,
+        1200
       ],
       "color": "#2f6f4e",
       "font_size": 24,

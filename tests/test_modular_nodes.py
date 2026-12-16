@@ -96,7 +96,6 @@ def _build_stubs():
     server_mod = types.ModuleType("server")
     server_mod.PromptServer = types.SimpleNamespace(instance=types.SimpleNamespace(routes=_RouteTable(), client_id=None))
 
-    latent_preview = types.ModuleType("latent_preview")
     numpy_mod = types.ModuleType("numpy")
     pil_mod = types.ModuleType("PIL")
     pil_mod.Image = types.SimpleNamespace()
@@ -109,7 +108,6 @@ def _build_stubs():
         "aiohttp": aiohttp_mod,
         "folder_paths": folder_paths,
         "server": server_mod,
-        "latent_preview": latent_preview,
         "numpy": numpy_mod,
         "PIL": pil_mod,
         "torch": torch_mod,
@@ -175,6 +173,40 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             "ComfyTelaEngineManager", "ComfyTelaModelInspector", "ComfyTelaRelayVSR", "ComfyTelaVideoDub",
         }
         self.assertEqual(ids, expected)
+
+    def test_preview_is_native_only_and_prefers_local_int8(self):
+        n = self.node
+        b = n.backend
+        int8 = "taeh3_decoder_int8.safetensors"
+        stock = "taeh3.safetensors"
+        files = {"vae_approx": [stock, "other.safetensors", "taeh3.pt"], "vae": [int8]}
+        with patch.object(b.folder_paths, "get_filename_list", side_effect=lambda cat: files[cat]), \
+                patch.object(b.folder_paths, "get_full_path_or_raise", side_effect=lambda cat, file: file, create=True):
+            inputs = {i.id: i for i in n.TelaPreview.define_schema().inputs}
+            self.assertNotIn("preview_method", inputs)
+            self.assertEqual(inputs["taeh3_model"].kwargs["options"], ["auto", stock, int8])
+            self.assertEqual(b.taeh3_path("auto").name, int8)
+            self.assertEqual(b.taeh3_path(stock).name, stock)
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                b.taeh3_path("other.safetensors")
+            files.update(vae=[], vae_approx=[])
+            self.assertIs(n.TelaPreview.validate_inputs(stock), True)
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                b.taeh3_path(stock)
+            with self.assertRaisesRegex(ValueError, int8):
+                b.taeh3_path("auto")
+        prompt = types.SimpleNamespace(original_prompt={
+            "2": {"class_type": "Reroute", "inputs": {"input": ["1", 3]}},
+            "3": {"class_type": n.PREVIEW_ID, "inputs": {"preview": ["2", 0], "preview_frames": 4}},
+        })
+        self.assertEqual(n._preview_settings(prompt, "1")["preview_frames"], 4)
+        self.assertEqual(n._preview_settings(prompt, "4")["preview_frames"], 0)
+        data = {"history": [{"frames": ["jpeg"]}], "config": n._preview_config()}
+        ui = n.TelaPreview.execute(data, fps=12).kwargs["ui"]["tela_preview"][0]
+        self.assertNotIn("error", ui)
+        self.assertEqual(ui["fps"], 12)
+        changed = n.TelaPreview.execute(data, preview_frames=2).kwargs["ui"]["tela_preview"][0]
+        self.assertIn("sampler again", changed["error"])
 
     def test_sampler_and_advanced_options_schema_and_defaults(self):
         schema = self.node.TelaH3Sampler.define_schema()
@@ -337,7 +369,8 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
         self.assertEqual([item.id for item in status_schema.inputs], ["status"])
         self.assertEqual([item.id for item in status_schema.outputs], ["json"])
 
-        summary = {"mode": "T2VA", "engine": "0.5.20", "frames": 90, "note": "中文"}
+        summary = {"mode": "T2VA", "engine": "0.5.22", "frames": 90, "note": "中文",
+                   "warnings": ["running 8 steps on 基础.safetensors with no LoRA can produce under-denoised video and quiet audio"]}
         out = self.node.TelaStatusDisplay.execute(summary)
         self.assertEqual(json.loads(out.args[0]), summary)
         self.assertIn("中文", out.args[0])
