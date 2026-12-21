@@ -245,7 +245,7 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             "keyframe_until", "prompt_only_refs",
             "use_guide_audio", "audio_lock_window",
             "resume_groups", "retry_group_oom",
-            "refiner_residency", "cuda_graph",
+            "refiner_residency", "cuda_graph", "step_cache",
         ])
         self.assertEqual(_input_default(adv_map["native_sampler"]), "euler")
         self.assertEqual(_input_default(adv_map["window_count"]), "match_inputs")
@@ -257,6 +257,7 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
         self.assertIs(_input_default(adv_map["swiglu_quant"]), False)
         self.assertEqual(_input_default(adv_map["refiner_residency"]), "auto")
         self.assertEqual(_input_default(adv_map["cuda_graph"]), "off")
+        self.assertEqual(_input_default(adv_map["step_cache"]), "off")
         self.assertTrue(adv_map["negative_prompt"].kwargs.get("force_input"))
         self.assertTrue(adv_map["negative_prompt"].kwargs.get("optional"))
 
@@ -273,6 +274,7 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
         self.assertIs(params["swiglu_quant"].default, False)
         self.assertEqual(params["refiner_residency"].default, "auto")
         self.assertEqual(params["cuda_graph"].default, "off")
+        self.assertEqual(params["step_cache"].default, "off")
         self.assertIsNone(params["guidance"].default)
 
     def test_advanced_options_validates_and_emits_typed_dict(self):
@@ -293,13 +295,14 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             audio_mode="forced", output_mode="video",
             vram_limit_gb=12.0, ram_budget_gb=32.0, cfg=2.5, negative_prompt="blurry",
             video_shift=10.0, swiglu_quant=True, refiner_residency="host", cuda_graph="auto",
-            keyframe_until=0.4, audio_lock_window="0.4s-1.2s",
+            keyframe_until=0.4, audio_lock_window="0.4s-1.2s", step_cache="liteca",
         ).args[0]
         self.assertEqual(out["native_sampler"], "res_2s")
         self.assertEqual(out["negative_prompt"], "blurry")
         self.assertIs(out["swiglu_quant"], True)
         self.assertEqual(out["refiner_residency"], "host")
         self.assertEqual(out["cuda_graph"], "auto")
+        self.assertEqual(out["step_cache"], "liteca")
 
         for bad in (
             {"native_sampler": "unknown_sampler"},
@@ -309,6 +312,7 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             {"output_mode": "gif"},
             {"refiner_residency": "disk"},
             {"cuda_graph": "force"},
+            {"step_cache": "tea"},
             {"cfg": 0.5},
             {"video_shift": 0.0},
             {"keyframe_until": 1.5},
@@ -326,16 +330,28 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
         config = n.TelaSpectralTracing.execute
         plan = types.SimpleNamespace(windows=[(0, 90)], window_frames=90, overlap=22, blend="pin")
         options = n.sampling.render_window_options
+        adapt = n.sampling.spectral_option_for_engine
         for opt in (None, config(mode="off").args[0]["option"]):
             self.assertEqual(options(plan, opt), ["window-frames=90", "window-overlap=22", "window-blend=pin"])
         self.assertEqual(options(plan, config().args[0]["option"]), ["spectral=on:0.01:0"])
         self.assertEqual(config(delta=0.02, min_scale=0.6).args[0]["option"], "on:0.02:0.6")
+        self.assertEqual(config("on", delta=0.25, min_scale=0.0).args[0]["option"], "on:0.25:0")
+        self.assertEqual(config("speed", delta=0.02, min_scale=0.5).args[0]["option"], "speed:0.02:0.5")
         for schedule in ("0.65@0,1.0@2", "30x52@0,46x80@2"):
-            self.assertEqual(config("fixed", schedule=schedule).args[0]["option"], "fixed:" + schedule)
+            self.assertEqual(config("fixed", schedule=schedule).args[0]["option"], "on:" + schedule)
+            self.assertEqual(config("speed_fixed", schedule=schedule).args[0]["option"], "speed:" + schedule)
+            self.assertEqual(adapt("on:" + schedule, 23), "fixed:" + schedule)
+            self.assertEqual(adapt("on:" + schedule, 24), "on:" + schedule)
+            self.assertEqual(adapt("fixed:" + schedule, 26), "on:" + schedule)
+            self.assertEqual(adapt("speed:" + schedule, 24), "speed:" + schedule)
+        with self.assertRaisesRegex(ValueError, "0.5.24"):
+            adapt("speed:0.01:0", 23)
+        with self.assertRaisesRegex(ValueError, "0.5.23"):
+            adapt("on:0.01:0", 22)
         for schedule in ("", "0.65@1", "1@0,1@0", "31x52@0", "0@0", "2@0", "1@0,0.5@1", "30x52@0,28x54@1"):
             with self.assertRaises(ValueError):
                 config("fixed", schedule=schedule)
-        for delta, minimum in [(0, 0), (1, 0), (0.1, -1), (0.1, 1.1)]:
+        for delta, minimum in [(0, 0), (0.26, 0), (1, 0), (0.1, -1), (0.1, 1.1)]:
             with self.assertRaises(ValueError):
                 config("on", delta, minimum)
         plan.windows.append((68, 158))
@@ -344,15 +360,17 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
 
     def test_spectral_worker_arguments_and_legacy_fallback(self):
         n = self.node
-        engine = types.SimpleNamespace(version="0.5.23", root=ROOT, library="libtela")
+        engine = types.SimpleNamespace(version="0.5.26", root=ROOT, library="libtela")
         resources = dict(version=engine.version, vram_mib=24000, ram_mib=64000, has_image_tools=True)
         hidden = types.SimpleNamespace(unique_id="1", dynprompt=None)
         config = n.TelaSpectralTracing.execute().args[0]
+        fixed_cfg = n.TelaSpectralTracing.execute("fixed", schedule="0.65@0,1.0@2").args[0]
+        speed_cfg = n.TelaSpectralTracing.execute("speed", delta=0.02, min_scale=0.5).args[0]
         windows = [("test", 90, 22, "inherit", "inherit", [], [], "2", [], "")]
 
-        def render(spectral=None):
+        def render(spectral=None, **kwargs):
             return n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25,
-                                           attention="spark", spectral=spectral).args[-1]
+                                           attention="spark", spectral=spectral, **kwargs).args[-1]
 
         with (patch.object(n.TelaH3Sampler, "hidden", hidden, create=True),
               patch.object(n, "model_management", InterruptProcessingException=InterruptedError),
@@ -370,6 +388,18 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             self.assertIn("spectral=on:0.01:0", job["options"])
             self.assertIn("spark=on", job["options"])
             self.assertFalse(any(opt.startswith("window-") for opt in job["options"]))
+
+            self.assertEqual(render(fixed_cfg)["spectral"], "on:0.65@0,1.0@2")
+            self.assertIn("spectral=on:0.65@0,1.0@2", worker.call_args.args[2]["options"])
+            self.assertEqual(render(speed_cfg)["spectral"], "speed:0.02:0.5")
+            self.assertIn("spectral=speed:0.02:0.5", worker.call_args.args[2]["options"])
+
+            engine.version = resources["version"] = "0.5.23"
+            self.assertEqual(render(fixed_cfg)["spectral"], "fixed:0.65@0,1.0@2")
+            self.assertIn("spectral=fixed:0.65@0,1.0@2", worker.call_args.args[2]["options"])
+            with self.assertRaisesRegex(ValueError, "0.5.24"):
+                render(speed_cfg)
+
             engine.version = resources["version"] = "0.5.22"
             with self.assertRaisesRegex(ValueError, "0.5.23"):
                 render(config)
@@ -377,6 +407,93 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             options = worker.call_args.args[2]["options"]
             self.assertIn("window-frames=90", options)
             self.assertFalse(any(opt.startswith("spectral=") for opt in options))
+
+    def test_liteca_step_cache_cfg_guard_and_v1_metadata(self):
+        import struct
+        import tempfile
+
+        n = self.node
+        engine = types.SimpleNamespace(version="0.5.26", root=ROOT, library="libtela")
+        resources = dict(version=engine.version, vram_mib=24000, ram_mib=64000, has_image_tools=True)
+        hidden = types.SimpleNamespace(unique_id="1", dynprompt=None)
+        windows = [("test", 90, 22, "inherit", "inherit", [], [], "2", [], "")]
+        liteca_adv = n.TelaAdvancedOptions.execute(step_cache="liteca").args[0]
+
+        with (patch.object(n.TelaH3Sampler, "hidden", hidden, create=True),
+              patch.object(n, "model_management", InterruptProcessingException=InterruptedError),
+              patch.object(n.system_memory, "virtual_memory_available", return_value=64000 << 20, create=True),
+              patch.object(n.folder_paths, "get_temp_directory", return_value=ROOT, create=True),
+              patch.object(n.backend, "model_path", return_value=Path(__file__)),
+              patch.object(n.headers, "inspect", return_value=dict(capability=None, blocked=0, repairable=0)),
+              patch.object(n.backend, "cuda_device", return_value=0),
+              patch.object(n.runtime, "ensure", return_value=(engine, resources)),
+              patch.object(n.backend, "run_worker", return_value={"phase": "done"}) as worker,
+              patch.object(n.backend, "outputs", return_value=(None, None, None))):
+            # Active LiteCa on 25-step euler passes step-cache=liteca.
+            summary = n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25,
+                                              advanced_options=liteca_adv).args[-1]
+            self.assertEqual(summary["step_cache"], "liteca")
+            self.assertIn("step-cache=liteca", worker.call_args.args[2]["options"])
+
+            # Soft bypasses emit a warning and omit step-cache=liteca.
+            low_step = n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 8,
+                                               advanced_options=liteca_adv).args[-1]
+            self.assertEqual(low_step["step_cache"], "off")
+            self.assertNotIn("step-cache=liteca", worker.call_args.args[2]["options"])
+            self.assertTrue(any("at least 10 steps" in w for w in low_step["warnings"]))
+
+            lcm_adv = n.TelaAdvancedOptions.execute(native_sampler="lcm", step_cache="liteca").args[0]
+            stoch = n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25,
+                                            advanced_options=lcm_adv).args[-1]
+            self.assertEqual(stoch["step_cache"], "off")
+            self.assertTrue(any("deterministic 1-stage sampler" in w for w in stoch["warnings"]))
+
+            # Hard conflicts fail before model access.
+            with self.assertRaisesRegex(ValueError, "Spectral Tracing"):
+                n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25,
+                                        advanced_options=liteca_adv,
+                                        spectral=n.TelaSpectralTracing.execute().args[0])
+            with self.assertRaisesRegex(ValueError, "ControlNet"):
+                n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25,
+                                        advanced_options=liteca_adv, controlnet={})
+
+            # CFG > 1.0 requires non-empty negative prompt upfront.
+            cfg_no_neg = n.TelaAdvancedOptions.execute(cfg=4.5, negative_prompt="   ").args[0]
+            with self.assertRaisesRegex(ValueError, "non-empty Negative Prompt"):
+                n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25,
+                                        advanced_options=cfg_no_neg)
+            with self.assertRaisesRegex(ValueError, "non-empty Negative Prompt"):
+                n.TelaVideoDub.execute(
+                    video=object(), prompt="rain", checkpoint="a.safetensors",
+                    text_encoder="b.safetensors", video_vae="c.safetensors", audio_vae="d.safetensors",
+                    advanced_options=cfg_no_neg,
+                )
+
+            # Older engine rejects LiteCa cleanly.
+            engine.version = resources["version"] = "0.5.23"
+            with self.assertRaisesRegex(ValueError, "0.5.24"):
+                n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25,
+                                        advanced_options=liteca_adv)
+
+        # Engine log parser surfaces liteca_disable warnings.
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "tela.log"
+            log_file.write_text("[tela:perf] liteca_disable=stochastic_sampler\n", encoding="utf-8")
+            parsed = list(n.backend._engine_warnings(log_file))
+            self.assertEqual(parsed, [("liteca_disabled", "LiteCa Step Cache was bypassed by Tela (stochastic_sampler).")])
+
+            # Checkpoint inspector cleanly accepts Tela 0.5.26 v1 tela.* quant metadata.
+            ckpt = Path(tmp) / "quant_v1.safetensors"
+            header = {
+                "__metadata__": {"tela.quant_version": "1", "tela.format": "int4", "comfyui_tela.model_capability": "Ref2VA"},
+                "blocks.0.attn.qkv_proj.weight": {"dtype": "U8", "shape": [2, 2], "data_offsets": [0, 4]},
+            }
+            raw_header = json.dumps(header).encode("utf-8")
+            ckpt.write_bytes(struct.pack("<Q", len(raw_header)) + raw_header + b"\x00\x00\x00\x00")
+            inspected = n.headers.inspect(ckpt)
+            self.assertEqual(inspected["capability"], "Ref2VA")
+            self.assertEqual(inspected["blocked"], 0)
+            self.assertEqual(inspected["repairable"], 0)
 
     def test_spectral_conflicts_before_model_access(self):
         n = self.node

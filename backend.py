@@ -643,6 +643,10 @@ def _engine_warnings(path):
                     yield "low_step_no_lora", match.group().strip()
             elif "unmatched/incompatible tensor(s)" in line and "adapter(s); skipped " in line:
                 yield "lora_skipped", line.strip()
+            elif "liteca_disable" in line:
+                match = re.search(r"\bliteca_disable=([^\s,]+)", line)
+                reason = match.group(1) if match else line.strip()
+                yield "liteca_disabled", f"LiteCa Step Cache was bypassed by Tela ({reason})."
 
 
 def _events(stream):

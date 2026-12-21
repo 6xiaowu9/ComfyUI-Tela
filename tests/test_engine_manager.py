@@ -379,11 +379,10 @@ class EngineManagerTests(unittest.TestCase):
             self.assertIn(asset_134, fetch.call_args.args[0].full_url)
             self.assertEqual(runtime.installed_variants().get(version), "cu134")
 
-    def test_0523_checksums_and_doctor_kernel_image_probe(self):
-        self.assertEqual(runtime.VERSION, "0.5.23")
-        self.assertIn("0.5.20", runtime._PINNED)
-        self.assertIn("0.5.21", runtime._PINNED)
-        for ver in ("0.5.20", "0.5.21", "0.5.22", "0.5.23"):
+    def test_0526_checksums_and_doctor_kernel_image_probe(self):
+        self.assertEqual(runtime.VERSION, "0.5.26")
+        for ver in ("0.5.20", "0.5.21", "0.5.22", "0.5.23", "0.5.24", "0.5.25", "0.5.26"):
+            self.assertIn(ver, runtime._PINNED)
             self.assertEqual(len(runtime._PINNED[ver]), 4)
 
         fake_engine = runtime.Runtime(self.root / "tela.exe", self.root / "tela.dll", self.root, "0.5.21")

@@ -22,6 +22,11 @@ GUIDANCE_MODES = ("linear", "zero-star", "apg")
 GUIDANCE_NORM_STAGES = ("post", "pre")
 REFINER_RESIDENCIES = ("auto", "host")
 CUDA_GRAPH_MODES = ("off", "auto", "on")
+STEP_CACHE_MODES = ("off", "liteca")
+LITECA_MIN_STEPS = 10
+LITECA_SAMPLERS = ("euler", "piflow", "res_multistep", "dpmpp_2m")
+SPECTRAL_MODES = ("off", "on", "speed", "fixed", "speed_fixed")
+SPECTRAL_MAX_DELTA = 0.25
 SPECTRAL_SAMPLERS = ("euler", "lcm", "piflow", "res_multistep", "dpmpp_2m")
 SPECTRAL_WINDOW_ERROR = ("Spectral Tracing requires one native window. Use native mode with one Tela Window "
                          "and one prompt, or turn Spectral off for long videos. 仅支持单窗口，长视频请关闭 Spectral。")
@@ -30,12 +35,16 @@ SPECTRAL_WINDOW_ERROR = ("Spectral Tracing requires one native window. Use nativ
 def spectral_option(mode, delta, min_scale, schedule):
     if mode == "off":
         return None
-    if mode == "on":
-        if not 0 < delta < 1 or not 0 <= min_scale <= 1:
-            raise ValueError("Spectral Tracing requires 0 < Delta < 1 and 0 ≤ Min Scale ≤ 1.")
-        return f"on:{delta:g}:{min_scale:g}"
-    if mode != "fixed":
-        raise ValueError("Choose off, on or fixed for Spectral Tracing.")
+    if mode in ("on", "speed"):
+        if not (isinstance(delta, (int, float)) and not isinstance(delta, bool) and math.isfinite(delta)
+                and 0 < delta <= SPECTRAL_MAX_DELTA):
+            raise ValueError(f"Spectral Tracing requires 0 < Delta ≤ {SPECTRAL_MAX_DELTA:g}.")
+        if not (isinstance(min_scale, (int, float)) and not isinstance(min_scale, bool) and math.isfinite(min_scale)
+                and 0 <= min_scale <= 1):
+            raise ValueError("Spectral Tracing requires 0 ≤ Min Scale ≤ 1.")
+        return f"{mode}:{delta:g}:{min_scale:g}"
+    if mode not in ("fixed", "speed_fixed"):
+        raise ValueError("Choose off, on, speed, fixed or speed_fixed for Spectral Tracing.")
     stages = [item.strip() for item in schedule.split(",")]
     sizes = {}
     for stage in stages:
@@ -57,7 +66,45 @@ def spectral_option(mode, delta, min_scale, schedule):
         # Mixed scale / HxW stages need the engine's target latent dimensions.
         if len(before) == len(after) and any(a > b for a, b in zip(before, after)):
             raise ValueError("Spectral schedule sizes must not shrink.")
-    return "fixed:" + ",".join(stages)
+    prefix = "speed" if mode == "speed_fixed" else "on"
+    return f"{prefix}:" + ",".join(stages)
+
+
+def spectral_option_for_engine(option, engine_patch):
+    """Adapt canonical Tela 0.5.24+ spectral syntax for the active engine version."""
+    if not option:
+        return None
+    if engine_patch is None or engine_patch < 23:
+        raise ValueError("Spectral Tracing requires Tela 0.5.23 or later. Update in Tela Engine Manager or turn Spectral off.")
+    head, sep, rest = option.partition(":")
+    if head == "speed":
+        if engine_patch < 24:
+            raise ValueError("Spectral Tracing speed mode requires Tela 0.5.24 or later. Update in Tela Engine Manager or choose on / fixed.")
+        return option
+    if head == "fixed":
+        return option if engine_patch == 23 else (f"on:{rest}" if sep else "on")
+    if head == "on" and "@" in rest and engine_patch == 23:
+        return f"fixed:{rest}"
+    return option
+
+
+def liteca_bypass_reasons(*, step_count, sampler, has_slg=False, keyframe_until=0.0,
+                          has_audio_lock=False, multi_window=False):
+    """Return human-readable reasons why Tela 0.5.24+ LiteCa step cache would be bypassed."""
+    reasons = []
+    if step_count < LITECA_MIN_STEPS:
+        reasons.append(f"requires at least {LITECA_MIN_STEPS} steps (got {step_count})")
+    if sampler not in LITECA_SAMPLERS:
+        reasons.append(f"requires a deterministic 1-stage sampler ({', '.join(LITECA_SAMPLERS)}; got {sampler})")
+    if has_slg:
+        reasons.append("incompatible with SLG")
+    if keyframe_until:
+        reasons.append("incompatible with Keyframe Until > 0")
+    if has_audio_lock:
+        reasons.append("incompatible with partial Audio Lock Window")
+    if multi_window:
+        reasons.append("disabled on multi-window / grouped renders")
+    return reasons
 
 
 def render_window_options(plan, spectral):

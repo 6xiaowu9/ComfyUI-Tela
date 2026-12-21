@@ -224,16 +224,16 @@ class TelaSpectralTracing(io.ComfyNode):
     def define_schema(cls):
         return io.Schema(
             node_id="ComfyTelaSpectralTracing", display_name="Tela Spectral Tracing", category="Tela/H3",
-            description="Tela 0.5.23+ coarse-to-fine diffusion. Single native window only. 多窗口长视频请关闭或断开此节点。",
+            description="Tela 0.5.23+ coarse-to-fine diffusion (speed mode requires Tela 0.5.24+). Single native window only. 多窗口长视频请关闭或断开此节点。",
             inputs=[
-                _enum("mode", ["off", "on", "fixed"], display_name="Mode", default="on",
-                      tooltip="On adapts resolution automatically. Fixed uses Schedule. Off restores engine defaults."),
-                io.Float.Input("delta", display_name="Delta", default=0.01, min=0.000001, max=0.999999,
-                               step=0.001, tooltip="Noise threshold for on mode."),
+                _enum("mode", list(sampling.SPECTRAL_MODES), display_name="Mode", default="on",
+                      tooltip="on adapts resolution automatically. speed (0.5.24+) also shrinks dense reference images on coarse steps. fixed / speed_fixed use Schedule. off restores engine defaults."),
+                io.Float.Input("delta", display_name="Delta", default=0.01, min=0.000001, max=sampling.SPECTRAL_MAX_DELTA,
+                               step=0.001, tooltip="Noise threshold in (0, 0.25] for on / speed modes."),
                 io.Float.Input("min_scale", display_name="Min Scale", default=0.0, min=0.0, max=1.0,
-                               step=0.01, tooltip="Minimum scale for on mode. Zero selects automatically."),
+                               step=0.01, tooltip="Minimum scale for on / speed modes. Zero selects automatically."),
                 io.String.Input("schedule", display_name="Schedule", default="0.65@0,1.0@2",
-                                tooltip="Fixed mode only. Use scale@step or latent HxW@step, starting at step 0."),
+                                tooltip="fixed / speed_fixed modes only. Use scale@step or latent HxW@step, starting at step 0."),
             ],
             outputs=[SPECTRAL.Output("spectral", display_name="Spectral Tracing")],
         )
@@ -484,6 +484,9 @@ class TelaAdvancedOptions(io.ComfyNode):
                 _enum("cuda_graph", list(sampling.CUDA_GRAPH_MODES), display_name="CUDA Graph",
                       default="off", optional=True,
                       tooltip="Static-shape DiT CUDA Graph capture (Tela 0.5.21+): off, auto (<= 16,384 tokens), or on."),
+                _enum("step_cache", list(sampling.STEP_CACHE_MODES), display_name="Step Cache",
+                      default="off", optional=True,
+                      tooltip="Step-level DiT cache (Tela 0.5.24+): liteca delivers 1.7x-1.8x speedup on 10+ step deterministic ODE runs (euler, piflow, res_multistep, dpmpp_2m) with zero tuning knobs."),
             ],
             outputs=[ADVANCED_OPTIONS.Output("advanced_options", display_name="Advanced Options")],
         )
@@ -507,7 +510,7 @@ class TelaAdvancedOptions(io.ComfyNode):
                 video_shift=12.0, audio_shift=3.0, swiglu_quant=False, spark_reblock_reuse=True,
                 refiner_residency="auto", cuda_graph="off",
                 plato_key=NONE, keyframe_until=0.0, prompt_only_refs="", use_guide_audio=False,
-                audio_lock_window="", resume_groups=False, retry_group_oom=True):
+                audio_lock_window="", resume_groups=False, retry_group_oom=True, step_cache="off"):
         sampling.sampler_name(native_sampler)
         if window_count not in ("auto", "match_inputs"):
             raise ValueError("Invalid Window Count setting. Choose auto or match_inputs.")
@@ -521,6 +524,8 @@ class TelaAdvancedOptions(io.ComfyNode):
             raise ValueError("Invalid Refiner Residency. Choose auto or host.")
         if cuda_graph not in sampling.CUDA_GRAPH_MODES:
             raise ValueError("Invalid CUDA Graph mode. Choose off, auto, or on.")
+        if step_cache not in sampling.STEP_CACHE_MODES:
+            raise ValueError("Invalid Step Cache mode. Choose off or liteca.")
         for value in (vram_limit_gb, ram_budget_gb, video_vram_reserve_gb, video_ram_reserve_gb):
             sampling.gb_to_mib(0 if value is None else value)
         if not (0.1 <= video_shift <= 40 and 0.1 <= audio_shift <= 40):
@@ -549,6 +554,7 @@ class TelaAdvancedOptions(io.ComfyNode):
             "spark_reblock_reuse": bool(spark_reblock_reuse),
             "refiner_residency": refiner_residency,
             "cuda_graph": cuda_graph,
+            "step_cache": step_cache,
             "plato_key": plato_key,
             "keyframe_until": keyframe_until,
             "prompt_only_refs": prompt_only_refs,
@@ -720,6 +726,7 @@ class TelaVideoDub(io.ComfyNode):
         spark_reblock_reuse = adv_opts.get("spark_reblock_reuse", True)
         refiner_residency = adv_opts.get("refiner_residency", "auto")
         cuda_graph = adv_opts.get("cuda_graph", "off")
+        step_cache = adv_opts.get("step_cache", "off")
         plato_key = adv_opts.get("plato_key", NONE)
         audio_lock_window = adv_opts.get("audio_lock_window", "")
 
@@ -740,10 +747,14 @@ class TelaVideoDub(io.ComfyNode):
             raise ValueError("Video Shift and Audio Shift must be in [0.1, 40].")
         if not 1 <= cfg <= 100 or "\x00" in negative_prompt:
             raise ValueError("CFG must be in [1, 100] and Negative Prompt cannot contain NUL bytes.")
+        if cfg > 1 and not negative_prompt.strip():
+            raise ValueError("CFG above 1.0 requires a non-empty Negative Prompt in Tela Advanced Options.")
         if refiner_residency not in sampling.REFINER_RESIDENCIES:
             raise ValueError("Invalid Refiner Residency. Choose auto or host.")
         if cuda_graph not in sampling.CUDA_GRAPH_MODES:
             raise ValueError("Invalid CUDA Graph mode. Choose off, auto, or on.")
+        if step_cache not in sampling.STEP_CACHE_MODES:
+            raise ValueError("Invalid Step Cache mode. Choose off or liteca.")
         if guidance_needs_cfg and cfg <= 1:
             raise ValueError("Tela Guidance CFG stages require CFG > 1.0 in Tela Advanced Options.")
         if audio_mode == "none":
@@ -787,6 +798,8 @@ class TelaVideoDub(io.ComfyNode):
         engine_patch = runtime._supported_patch(engine.version)
         if engine_patch is None or engine_patch < 21:
             raise ValueError("Tela Video Dub (--dub) requires Tela 0.5.21 or later.")
+        if step_cache == "liteca" and engine_patch < 24:
+            raise ValueError("LiteCa Step Cache requires Tela 0.5.24 or later.")
         if not resources["has_image_tools"]:
             raise RuntimeError("Tela Video Dub needs ffmpeg and ffprobe (on PATH or via TELA_FFMPEG/TELA_FFPROBE).")
 
@@ -810,6 +823,8 @@ class TelaVideoDub(io.ComfyNode):
 
         def report(event):
             if event.get("phase") == "warning":
+                if event.get("code") in ("low_step_no_lora", "lora_skipped", "liteca_disabled") and event["message"] in warnings:
+                    return
                 warnings.append(event["message"])
 
         with tempfile.TemporaryDirectory(prefix="tela-dub-", dir=temp) as tmp:
@@ -827,6 +842,16 @@ class TelaVideoDub(io.ComfyNode):
                 audio_opt = f"audio=forced:{audio_lock}"
             else:
                 audio_opt = "audio=generate"
+
+            effective_step_cache = step_cache
+            if step_cache == "liteca":
+                liteca_reasons = sampling.liteca_bypass_reasons(
+                    step_count=step_count, sampler=active_sampler,
+                    has_slg=bool(slg_opt), has_audio_lock=audio_lock is not None,
+                )
+                if liteca_reasons:
+                    report({"phase": "warning", "message": "LiteCa Step Cache bypassed: " + "; ".join(liteca_reasons) + "."})
+                    effective_step_cache = "off"
 
             audio_files = backend.dub_audio_refs(directory, audio_refs, media["frames_24"])
             options = [
@@ -849,6 +874,8 @@ class TelaVideoDub(io.ComfyNode):
                 options.append("refiner-residency=host")
             if cuda_graph != "off":
                 options.append(f"cuda-graph={cuda_graph}")
+            if effective_step_cache != "off":
+                options.append(f"step-cache={effective_step_cache}")
             if guidance_opt:
                 options.append(f"guidance={guidance_opt}")
             if slg_opt:
@@ -880,6 +907,7 @@ class TelaVideoDub(io.ComfyNode):
                 "gpu": resources.get("gpu"), "engine": resources["version"],
                 "sampler": active_sampler, "scheduler": scheduler, "step_count": step_count,
                 "seed": seed, "guidance": guidance_opt, "slg": slg_opt,
+                "step_cache": effective_step_cache,
                 "unpruned_adaln": bool(report_quant.get("unpruned_adaln")),
                 "audio_opt": audio_opt, "warnings": warnings,
             }
@@ -1002,7 +1030,7 @@ class TelaH3Sampler(io.ComfyNode):
                 audio_mode="generate", cfg=1.0, negative_prompt=None, audio_shift=3.0, keyframe_until=0,
                 native_sampler="euler", swiglu_quant=False, audio_lock_window="", plato_key=NONE,
                 dials=None, controlnet=None, guidance=None, spark_reblock_reuse=True, prompt_only_refs="",
-                refiner_residency="auto", cuda_graph="off",
+                refiner_residency="auto", cuda_graph="off", step_cache="off",
                 output_mode="auto", execution_mode="native", group_size=6, continuation="overlap_video",
                 resume_groups=False, return_latent=False, video_vram_reserve_gb=0.0, video_ram_reserve_gb=0.0, retry_group_oom=True,
                 archive_latents=False, advanced_options=None, spectral=None):
@@ -1025,6 +1053,7 @@ class TelaH3Sampler(io.ComfyNode):
             spark_reblock_reuse = adv_opts.get("spark_reblock_reuse", spark_reblock_reuse)
             refiner_residency = adv_opts.get("refiner_residency", refiner_residency)
             cuda_graph = adv_opts.get("cuda_graph", cuda_graph)
+            step_cache = adv_opts.get("step_cache", step_cache)
             plato_key = adv_opts.get("plato_key", plato_key)
             keyframe_until = adv_opts.get("keyframe_until", keyframe_until)
             prompt_only_refs = adv_opts.get("prompt_only_refs", prompt_only_refs)
@@ -1063,7 +1092,7 @@ class TelaH3Sampler(io.ComfyNode):
             if event["phase"] == "preview_error":
                 preview_error = event["message"]
             if event["phase"] == "warning":
-                if event.get("code") in ("low_step_no_lora", "lora_skipped") and event["message"] in warnings:
+                if event.get("code") in ("low_step_no_lora", "lora_skipped", "liteca_disabled") and event["message"] in warnings:
                     return
                 warnings.append(event["message"])
             if event["phase"] == "step":
@@ -1091,6 +1120,8 @@ class TelaH3Sampler(io.ComfyNode):
             if not entries:
                 raise ValueError("Connect at least one Tela Window.")
             sampler = sampling.sampler_name(native_sampler if sampler is None else sampler)
+            if step_cache not in sampling.STEP_CACHE_MODES:
+                raise ValueError("Invalid Step Cache mode. Choose off or liteca.")
             if spectral_opt:
                 if grouped or len(entries) != 1 or len(sampling.prompt_parts([entries[0][0]])) > 1:
                     raise ValueError(sampling.SPECTRAL_WINDOW_ERROR)
@@ -1098,6 +1129,10 @@ class TelaH3Sampler(io.ComfyNode):
                     raise ValueError("Spectral Tracing requires no ControlNet, no active Guidance/SLG and Keyframe Until 0.")
                 if sampler not in sampling.SPECTRAL_SAMPLERS:
                     raise ValueError("Spectral Tracing requires one of: " + ", ".join(sampling.SPECTRAL_SAMPLERS))
+                if step_cache == "liteca":
+                    raise ValueError("LiteCa Step Cache cannot be combined with Spectral Tracing.")
+            if step_cache == "liteca" and controlnet is not None:
+                raise ValueError("LiteCa Step Cache cannot be combined with ControlNet.")
             if archive_latents and not file_output:
                 raise ValueError("Archive Latents requires Video output. For Images, connect Video Latent to Save Latent.")
             if (file_output and "2" in slots) or (not file_output and "4" in slots):
@@ -1136,6 +1171,8 @@ class TelaH3Sampler(io.ComfyNode):
                 raise ValueError("Choose generate, none, or forced for Audio Mode.")
             if not 1 <= cfg <= 100 or "\x00" in negative_prompt:
                 raise ValueError("CFG must be in [1, 100] and Negative Prompt cannot contain NUL bytes.")
+            if cfg > 1 and not negative_prompt.strip():
+                raise ValueError("CFG above 1.0 requires a non-empty Negative Prompt in Tela Advanced Options.")
             if refiner_residency not in sampling.REFINER_RESIDENCIES:
                 raise ValueError("Invalid Refiner Residency. Choose auto or host.")
             if cuda_graph not in sampling.CUDA_GRAPH_MODES:
@@ -1204,8 +1241,8 @@ class TelaH3Sampler(io.ComfyNode):
                 sigmas = samplers.calculate_sigmas(flow, scheduler, steps)
             knots = sampling.schedule(steps, sigmas)
             step_count = len(sigmas) - 1 if sigmas is not None else steps
-            if spectral_opt and spectral_opt.startswith("fixed:"):
-                if any(int(stage.split("@")[1]) >= step_count for stage in spectral_opt[6:].split(",")):
+            if spectral_opt and "@" in spectral_opt:
+                if any(int(stage.split("@")[1]) >= step_count for stage in spectral_opt.split(":", 1)[1].split(",")):
                     raise ValueError(f"Spectral schedule steps must be below {step_count}.")
             if custom_sigmas:
                 report({"phase": "steps", "steps": len(sigmas) - 1})
@@ -1425,8 +1462,9 @@ class TelaH3Sampler(io.ComfyNode):
                 raise ValueError("Prompt-Only Refs requires Tela 0.5.20 or later.")
             if report_quant.get("unpruned_adaln") and (engine_patch is None or engine_patch < 21):
                 raise ValueError("Unpruned Comfy-Org H3 checkpoints require Tela 0.5.21 or later (or use a pruned checkpoint).")
-            if spectral_opt and (engine_patch is None or engine_patch < 23):
-                raise ValueError("Spectral Tracing requires Tela 0.5.23 or later. Update in Tela Engine Manager or turn Spectral off.")
+            spectral_wire = sampling.spectral_option_for_engine(spectral_opt, engine_patch)
+            if step_cache == "liteca" and (engine_patch is None or engine_patch < 24):
+                raise ValueError("LiteCa Step Cache requires Tela 0.5.24 or later.")
             if has_guidance and (engine_patch is None or engine_patch < 21):
                 raise ValueError("Tela Guidance (--guidance / --slg) requires Tela 0.5.21 or later.")
             if refiner_residency == "host" and (engine_patch is None or engine_patch < 21):
@@ -1485,7 +1523,17 @@ class TelaH3Sampler(io.ComfyNode):
                 plan = sampling.plan_windows(work, len(parts), available, policy=window_policy,
                                              exact_count=exact_count, **budgets)
                 groups = [sampling.RenderGroup(0, 0, 0, plan)]
-            window_options = sampling.render_window_options(plan, spectral_opt)
+            window_options = sampling.render_window_options(plan, spectral_wire)
+            effective_step_cache = step_cache
+            if step_cache == "liteca":
+                liteca_reasons = sampling.liteca_bypass_reasons(
+                    step_count=step_count, sampler=sampler, has_slg=guidance_has_slg,
+                    keyframe_until=keyframe_until, has_audio_lock=audio_lock is not None,
+                    multi_window=grouped or len(plan.windows) > 1,
+                )
+                if liteca_reasons:
+                    report({"phase": "warning", "message": "LiteCa Step Cache bypassed: " + "; ".join(liteca_reasons) + "."})
+                    effective_step_cache = "off"
             if len(plan.windows) > 1 or grouped:
                 if sampler in sampling.HISTORY_SAMPLERS and plan.blend != "pin":
                     raise ValueError(f"{sampler} requires one window or pin blend for multi-window renders.")
@@ -1603,6 +1651,8 @@ class TelaH3Sampler(io.ComfyNode):
                     options.append("refiner-residency=host")
                 if cuda_graph != "off":
                     options.append(f"cuda-graph={cuda_graph}")
+                if effective_step_cache != "off":
+                    options.append(f"step-cache={effective_step_cache}")
                 if guidance_opt:
                     options.append(f"guidance={guidance_opt}")
                 if slg_opt:
@@ -1734,7 +1784,8 @@ class TelaH3Sampler(io.ComfyNode):
                                                           return_audio="1" in slots, return_latent=return_latent)
             summary = {**result, "run": execution, "checkpoint": model.name, "gpu": resources.get("gpu"),
                        "width": width, "height": height, "frames": frames, "seed": seed, "sampler": sampler,
-                       "scheduler": scheduler, "step_count": step_count, "spectral": spectral_opt,
+                       "scheduler": scheduler, "step_count": step_count, "spectral": spectral_wire,
+                       "step_cache": effective_step_cache,
                        "mode": mode, "capability": capability, "unpruned_adaln": bool(report_quant.get("unpruned_adaln")),
                        "controlnet": controlnet is not None, "guidance": guidance_opt, "slg": slg_opt,
                        "audio_mode": audio_mode, "reference_selection": reference_selection,

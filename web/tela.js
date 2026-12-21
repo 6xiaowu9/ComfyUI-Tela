@@ -851,10 +851,14 @@ function syncSpectralLabel(node, sync, registry) {
     const first = windows.length ? resolveInputLink(node, windows[0], watch)?.node : null;
     const chained = first?.inputs?.some(input => input.name === "previous" && input.link != null);
     const parts = String(value(first, "prompt") ?? "").split("||").filter(part => part.trim());
+    const advIndex = node.inputs.findIndex(input => input.name === "advanced_options" && input.link != null);
+    const advSource = advIndex >= 0 ? resolveInputLink(node, advIndex, watch)?.node : null;
     if (windows.length > 1 || chained || parts.length > 1 || value(node, "execution_mode") === "grouped") {
         socket.label = "⚠ Spectral · 仅限单窗口 / Single window only";
     } else if (node.inputs.some(input => input.name === "controlnet" && input.link != null)) {
         socket.label = "⚠ Spectral · 不兼容 / No ControlNet";
+    } else if (advSource && value(advSource, "step_cache") === "liteca") {
+        socket.label = "⚠ Spectral · 不兼容 / No LiteCa";
     }
 }
 
@@ -1141,7 +1145,8 @@ function formatModeBadge(info) {
     if (!info?.mode) return "";
     const extras = [];
     if (info.controlnet) extras.push("ControlNet");
-    if (info.spectral) extras.push("Spectral");
+    if (info.spectral) extras.push(String(info.spectral).startsWith("speed") ? "Spectral (speed)" : "Spectral");
+    if (info.step_cache && info.step_cache !== "off") extras.push(info.step_cache === "liteca" ? "LiteCa" : info.step_cache);
     if (info.guidance) extras.push("Guidance");
     if (info.slg) extras.push("SLG");
     const parts = [info.mode + (extras.length ? ` + ${extras.join(" + ")}` : "")];

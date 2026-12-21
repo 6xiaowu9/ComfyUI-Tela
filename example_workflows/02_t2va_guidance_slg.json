@@ -175,7 +175,8 @@
         false,
         true,
         "auto",
-        "auto"
+        "auto",
+        "off"
       ]
     },
     {

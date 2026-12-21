@@ -2,9 +2,9 @@
 
 [English](https://github.com/6xiaowu9/ComfyUI-Tela/blob/main/README.md)
 
-`Tela H3 Sampler` 使用官方 Tela 引擎生成 MiniMax H3 视频与音频，默认引擎为 **Tela 0.5.23**。已安装的 Tela 稳定版本如果在 `>=0.5.5, <0.6.0` 范围内，并通过 ABI 5 和数据结构校验，也可使用（同时兼容 `0.5.20+` 的 `libtela`/`tela_*` 与 `0.5.5–0.5.19` 的 `libh3`/`h3_*`）。`0.5.21+` 还支持直接加载未裁剪的 Comfy-Org H3 权重（加载期自动投影 AdaLN，ControlNet 仍需裁剪版权重）。采样器依赖近期支持 MiniMax H3 和 V3 自定义节点的 ComfyUI，运行平台为带 NVIDIA CUDA 的 Windows x64 或 Linux x86_64（`0.5.20+` 起支持 Turing `sm_75` 及以上架构）。
+`Tela H3 Sampler` 使用官方 Tela 引擎生成 MiniMax H3 视频与音频，默认引擎为 **Tela 0.5.26**。已安装的 Tela 稳定版本如果在 `>=0.5.5, <0.6.0` 范围内，并通过 ABI 5 和数据结构校验，也可使用（同时兼容 `0.5.20+` 的 `libtela`/`tela_*` 与 `0.5.5–0.5.19` 的 `libh3`/`h3_*`）。`0.5.21+` 还支持直接加载未裁剪的 Comfy-Org H3 权重（加载期自动投影 AdaLN，ControlNet 仍需裁剪版权重）。采样器依赖近期支持 MiniMax H3 和 V3 自定义节点的 ComfyUI，运行平台为带 NVIDIA CUDA 的 Windows x64 或 Linux x86_64（`0.5.20+` 起支持 Turing `sm_75` 及以上架构）。
 
-将 **Tela Spectral Tracing** 接到 H3 Sampler 的同名输入即可开启自动频域加速（Tela 0.5.23+）。仅支持 `native` 单窗口，可叠加 Spark。多窗口长视频请断开该节点或设为 `off`，采样器将使用引擎默认值。
+将 **Tela Spectral Tracing** 接到 H3 Sampler 的同名输入即可开启自动频域加速（Tela 0.5.23+；`speed` / `speed_fixed` 参考图同步压缩需 Tela 0.5.24+）。仅支持 `native` 单窗口，可叠加 Spark。多窗口长视频请断开该节点或设为 `off`，采样器将使用引擎默认值。
 
 ## 安装与接线
 
@@ -17,7 +17,7 @@
 
 **低步数警告**　用基础模型跑 10 步及以下时，Tela 0.5.22+ 可能提示去噪不足或音量偏低。**Tela Render Info** 和 JSON 的 `warnings` 会保留引擎提示，同一任务内去重。
 
-**高级覆盖节点（`Tela Advanced Options`）**　主节点 `Tela H3 Sampler` 保留模型、分辨率、窗口、`attention`、`scheduler`、`ref_image_size`、`execution_mode`、`group_size`、`continuation`（支持 `overlap_video`、`0.5.21+` 原生硬锁 `extend`、`anchor`、`independent`）、`return_latent`、`archive_latents`、种子/步数、固定音轨、`Legacy Sampler`、自定义 `sigmas` 及媒体/效果接线（含 `0.5.21+` **Tela Guidance** 可组合引导与跳层引导）；仅需覆盖默认值时挂载 **Tela Advanced Options**（`ComfyTelaAdvancedOptions`）到 `Advanced Options`：`native_sampler`（默认 `euler`）、`window_count`（默认 `match_inputs`）、`reference_selection`（默认 `mentioned`）、`audio_mode`（默认 `generate`）、`output_mode`（默认 `auto`）、显存/内存预算与预留（预留默认 `0`）、`cfg`、仅连线输入 `negative_prompt`、`video_shift`、`audio_shift`、`swiglu_quant`（默认 `false`）、`spark_reblock_reuse`、`refiner_residency`（`auto` / `host`，`0.5.21+`）、`cuda_graph`（`off` / `auto` / `on`，`0.5.21+`）、`plato_key`、`keyframe_until`、`prompt_only_refs`、`use_guide_audio`、`audio_lock_window`、`resume_groups`、`retry_group_oom`。
+**高级覆盖节点（`Tela Advanced Options`）**　主节点 `Tela H3 Sampler` 保留模型、分辨率、窗口、`attention`、`scheduler`、`ref_image_size`、`execution_mode`、`group_size`、`continuation`（支持 `overlap_video`、`0.5.21+` 原生硬锁 `extend`、`anchor`、`independent`）、`return_latent`、`archive_latents`、种子/步数、固定音轨、`Legacy Sampler`、自定义 `sigmas` 及媒体/效果接线（含 `0.5.21+` **Tela Guidance** 可组合引导与跳层引导）；仅需覆盖默认值时挂载 **Tela Advanced Options**（`ComfyTelaAdvancedOptions`）到 `Advanced Options`：`native_sampler`（默认 `euler`）、`window_count`（默认 `match_inputs`）、`reference_selection`（默认 `mentioned`）、`audio_mode`（默认 `generate`）、`output_mode`（默认 `auto`）、显存/内存预算与预留（预留默认 `0`）、`cfg`、仅连线输入 `negative_prompt`（`cfg > 1` 时必填非空负向提示词）、`video_shift`、`audio_shift`、`swiglu_quant`（默认 `false`）、`spark_reblock_reuse`、`refiner_residency`（`auto` / `host`，`0.5.21+`）、`cuda_graph`（`off` / `auto` / `on`，`0.5.21+`）、`step_cache`（`off` / `liteca`，`0.5.24+` 零调参步间缓存，适用于 10 步以上确定性 ODE 采样）、`plato_key`、`keyframe_until`、`prompt_only_refs`、`use_guide_audio`、`audio_lock_window`、`resume_groups`、`retry_group_oom`。
 
 **长视频**　由于 **Output Mode** 默认 `auto`，断开 Images 并直接连接 **Video → Save Video** 即可流式输出 H.264 MP4（需要 FFmpeg 的 libx264 编码器、ffprobe，有声视频还需 AAC；支持通过 `TELA_FFMPEG` / `TELA_FFPROBE` 指定路径）。默认 `native` 一次完成原生多窗口采样，也可直接在主节点切换为 `grouped`（`0.5.21+` 可选 `continuation = extend` 实现原生多帧潜空间硬锁续写，续跑与 OOM 重试开关在 **Tela Advanced Options** 中）。详见[实验性分组执行](PARAMETERS.zh-CN.md#长视频)与[三窗 API 示例](long-video.api.json)。
 

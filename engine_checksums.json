@@ -1,4 +1,22 @@
 {
+  "0.5.25": {
+    "tela-linux-x86_64-cu128.tar.gz": "5a637c0274550dbd05b4815f882a1ee868700a0629ec0570342f71ca720c411b",
+    "tela-windows-x86_64-cu128.zip": "d3484530f6e35c2ceb823e038dd98d5b43aadb5c77b068a321f90b4afaf5d292",
+    "tela-linux-x86_64-cu134.tar.gz": "62d5e86b78e9e5e2c40c1a6c0acdfcefac2e2d70e2834cec06b63f621abf3a59",
+    "tela-windows-x86_64-cu134.zip": "615f7e5f58e0d6904fac2bbacbe83673f0e14868e56e6690ee2eb0c481d4b80f"
+  },
+  "0.5.24": {
+    "tela-linux-x86_64-cu128.tar.gz": "ad4cf416ee8052405a18fe870737ced2d84da8bf46535bbe07962b94e6ec30a4",
+    "tela-windows-x86_64-cu128.zip": "2557e2071f15cd4b0e1dcfe14bc4ec0d6e13e3043b6d9a5dda48baae12d92d47",
+    "tela-linux-x86_64-cu134.tar.gz": "6cefb481e167745f5d63cc0609a8f1877f9c8af70e8dc84528898d31a393bc8c",
+    "tela-windows-x86_64-cu134.zip": "8c8008e7267b978d956362c5cfcb4966105e156c35b4635bcc6db49d7a5ca5ba"
+  },
+  "0.5.23": {
+    "tela-linux-x86_64-cu128.tar.gz": "0f7e0c457a3b0cc5cba17e01085990e8bca810f8dfb28a7c32c1dc8df304c917",
+    "tela-windows-x86_64-cu128.zip": "d80e745293950080f81729f4c6e7c6f33046633016e08e7a13fc7e7b428cfce2",
+    "tela-linux-x86_64-cu134.tar.gz": "ef45d6772aa52866d3db34d156c29444f06104d855ac7333657a1174d8f0fe80",
+    "tela-windows-x86_64-cu134.zip": "7b345092fd3275c417b1a3fb90b2b7b94cc9ca97d015395399b573aedf60bc0a"
+  },
   "0.5.22": {
     "tela-linux-x86_64-cu128.tar.gz": "b3bcdfdaec08f4148c8a8e7e1228def7788dd4d0a893421bc4e14ba1d374ecc9",
     "tela-windows-x86_64-cu128.zip": "d1a76a8dd03153e77204ad98838e58db03e4f537abde2073e8d00485f54ab1d5",

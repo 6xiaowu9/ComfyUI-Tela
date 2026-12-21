@@ -48,14 +48,15 @@ Optional override node (`ComfyTelaAdvancedOptions`) under `Tela/H3` that connect
 | RAM Budget (GB) · `ram_budget_gb` | `0.0` | `0` uses Tela's default, including `TELA_RAM_BUDGET`. Positive values also cap the plugin RAM estimate and pass `ram-budget` on Tela 0.5.9+. Set `TELA_SPILL_DIR` locally to choose the spill directory. |
 | VRAM Reserve (GB) · `video_vram_reserve_gb` | `0.0` | Safety headroom subtracted from free VRAM in all modes. |
 | RAM Reserve (GB) · `video_ram_reserve_gb` | `0.0` | Safety headroom subtracted from free host RAM in all modes. |
-| CFG · `cfg` | `1.0` | Classifier-free guidance (`1–100`). Values above `1` enable Negative Prompt and require a single sampling window. |
-| Negative Prompt · `negative_prompt` | — | Optional socket-only `STRING` input (no inline text box). Used only when `cfg > 1`. |
+| CFG · `cfg` | `1.0` | Classifier-free guidance (`1–100`). Values above `1` require a non-empty Negative Prompt and a single sampling window. |
+| Negative Prompt · `negative_prompt` | — | Optional socket-only `STRING` input (no inline text box). Required (non-empty) when `cfg > 1`. |
 | Video Shift · `video_shift` | `12.0` | Video flow clock shift (`0.1–40`). |
 | Audio Shift · `audio_shift` | `3.0` | Audio clock shift (`0.1–40`), still applied when Custom Sigmas are supplied. |
 | SwiGLU Quant · `swiglu_quant` | `false` | Tela 0.5.19+ when disabled. Fused SwiGLU activation quantization in the quantized DiT MLP. Disabled by default (`false` → `swiglu-quant=off`) for finer skin and grain texture on INT8 checkpoints; enable (`true`) on older engines or for maximum quantized throughput. |
 | Spark Reblock Reuse · `spark_reblock_reuse` | `true` | Tela 0.5.20+. Reuse the previous sparse step's block ordering under Spark attention. Disable (`false`) on few-step distilled runs (`<= 4` steps with multiple windows emits a warning). |
 | Refiner Residency · `refiner_residency` | `auto` | Tela 0.5.21+. `host` keeps H3's text refiner and conditioning projection in ~1.5 GiB of system RAM to free VRAM for `:branch` LoRAs. |
 | CUDA Graph · `cuda_graph` | `off` | Tela 0.5.21+. Opt-in static-shape DiT CUDA Graph capture (`off`, `auto` for `<= 16,384` tokens, or `on`). |
+| Step Cache · `step_cache` | `off` | Tela 0.5.24+. Zero-knob step-level DiT cache (`off` or `liteca`, 1.7×–1.8× faster on 10+ step deterministic ODE runs with `euler`, `piflow`, `res_multistep`, or `dpmpp_2m`). Rejected with Spectral Tracing or ControlNet; auto-bypassed with a Render Info warning for `< 10` steps, stochastic/`res_2s` samplers, SLG, `keyframe_until > 0`, partial `audio_lock_window`, or multi-window/grouped runs. |
 | Plato Key · `plato_key` | `(none)` | Tela 0.5.19+. Optional Plato Key projection `.safetensors` from `models/plato_keys` or `models/text_encoders` for smaller Qwen3-VL 2B/4B/8B text encoders. |
 | Keyframe Until · `keyframe_until` | `0.0` | `0` retains keyframes throughout. Positive values (`0–1`) release them below this sigma and require a single window. |
 | Prompt-Only Refs · `prompt_only_refs` | `""` | Tela 0.5.20+. Comma-separated image/video references (e.g. `全局图像 1`, `<Video 1>`, or `s0,g0`) sent only to the prompt encoder, skipping Video VAE encoding and DiT reference tokens. Cannot be used on audio refs or pinned/first/last frames. |
@@ -200,11 +201,11 @@ Configures MiniMax-H3 Fun ControlNet (v1/v2, Tela 0.5.20+) and connects to the s
 
 ## Tela Spectral Tracing
 
-Connect **Tela Spectral Tracing** to the matching H3 Sampler input to enable automatic coarse-to-fine diffusion (Tela 0.5.23+). Use one native window, optionally with Spark. For long videos disconnect it or select `off` to use engine defaults.
+Connect **Tela Spectral Tracing** to the matching H3 Sampler input to enable automatic coarse-to-fine diffusion (Tela 0.5.23+; `speed` / `speed_fixed` requires Tela 0.5.24+). Use one native window, optionally with Spark. For long videos disconnect it or select `off` to use engine defaults.
 
-In `on` mode Delta is the noise threshold (default 0.01, strictly between 0 and 1). Min Scale accepts 0 for auto or a fraction up to 1. In `fixed` mode set Schedule to scales such as `0.65@0,1.0@2` or latent HxW such as `30x52@0,46x80@2`. Start at step 0, keep sizes nondecreasing and use steps below the effective step count.
+In `on` and `speed` modes, Delta is the noise threshold (default `0.01`, in `(0, 0.25]`) and Min Scale accepts `0` for auto or a fraction up to `1`. `speed` (Tela 0.5.24+) also shrinks dense reference images via 2D-DCT on coarse steps (`+0 B` VRAM, zero audio drift). In `fixed` / `speed_fixed` modes, set Schedule to scales such as `0.65@0,1.0@2` or latent HxW such as `30x52@0,46x80@2` (automatically encoded as `on:<schedule>` / `speed:<schedule>` on Tela 0.5.24+ and `fixed:<schedule>` on Tela 0.5.23). Start at step 0, keep sizes nondecreasing and use steps below the effective step count.
 
-Use one prompt without `||` segments. The sampler socket flags multiple windows or grouped mode, and execution checks again. Disable ControlNet, Guidance stages and SLG, and set Keyframe Until to 0. Supported samplers are euler, lcm, piflow, res_multistep and dpmpp_2m. Render Info records the option in `spectral` or null when omitted.
+Use one prompt without `||` segments. The sampler socket flags multiple windows, grouped mode, ControlNet, or LiteCa Step Cache, and execution checks again. Disable ControlNet, LiteCa Step Cache, Guidance stages and SLG, and set Keyframe Until to 0. Supported samplers are `euler`, `lcm`, `piflow`, `res_multistep` and `dpmpp_2m`. Render Info records the option in `spectral` or null when omitted.
 
 ## Tela Guidance
 

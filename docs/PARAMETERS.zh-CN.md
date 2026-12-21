@@ -48,14 +48,15 @@
 | RAM Budget (GB) · `ram_budget_gb` | `0.0` | `0` 沿用 Tela 默认预算（含 `TELA_RAM_BUDGET`）；正值同时限制插件的 RAM 预估并传给引擎的 `ram-budget`（需 Tela 0.5.9+）。可通过本地环境变量 `TELA_SPILL_DIR` 指定权重溢写目录。 |
 | VRAM Reserve (GB) · `video_vram_reserve_gb` | `0.0` | 所有模式下从可用显存中扣除的安全预留。 |
 | RAM Reserve (GB) · `video_ram_reserve_gb` | `0.0` | 所有模式下从可用主机内存中扣除的安全预留。 |
-| CFG · `cfg` | `1.0` | 引导强度（`1–100`）；大于 `1` 时启用 Negative Prompt，且仅支持单窗。 |
-| Negative Prompt · `negative_prompt` | — | 仅连线口的可选 `STRING` 输入（不显示文本框），仅在 `cfg > 1` 时生效。 |
+| CFG · `cfg` | `1.0` | 引导强度（`1–100`）；大于 `1` 时必须连接非空 Negative Prompt，且仅支持单窗。 |
+| Negative Prompt · `negative_prompt` | — | 仅连线口的可选 `STRING` 输入（不显示文本框），`cfg > 1` 时必填非空文本。 |
 | Video Shift · `video_shift` | `12.0` | 视频流时间偏移（`0.1–40`）。 |
 | Audio Shift · `audio_shift` | `3.0` | 音频时钟偏移（`0.1–40`），接入 Custom Sigmas 时仍生效。 |
 | SwiGLU Quant · `swiglu_quant` | `false` | 关闭需 Tela 0.5.19+。控制量化 DiT MLP 的融合 SwiGLU 激活量化；默认关闭（`false` → `swiglu-quant=off`）以在 INT8 模型上保留更细腻的皮肤与胶片颗粒纹理，旧版引擎或追求极限量化吞吐时可开启（`true`）。 |
 | Spark Reblock Reuse · `spark_reblock_reuse` | `true` | 需 Tela 0.5.20+。在 Spark 稀疏注意力下复用上一步的块排序；少步蒸馏模型可关闭（`false`）以每步重算（`<= 4` 步多窗开启时会输出警告）。 |
 | Refiner Residency · `refiner_residency` | `auto` | 需 Tela 0.5.21+。设为 `host` 将 H3 文本 refiner 与条件投影保留在约 1.5 GiB 系统内存中，为 `:branch` LoRA 腾出显存。 |
 | CUDA Graph · `cuda_graph` | `off` | 需 Tela 0.5.21+。可选静态形状 DiT CUDA Graph 捕获（`off`、`auto`（`<= 16,384` tokens）或 `on`）。 |
+| Step Cache · `step_cache` | `off` | 需 Tela 0.5.24+。零调参步间 DiT 缓存（`off` 或 `liteca`，在 10 步以上的确定性 ODE 采样 `euler`/`piflow`/`res_multistep`/`dpmpp_2m` 上可提速 1.7×–1.8×）。不可与 Spectral Tracing 或 ControlNet 共用；步数 `< 10`、随机/`res_2s` 采样器、SLG、`keyframe_until > 0`、局部 `audio_lock_window` 或多窗/分组模式下会自动旁路并在 Render Info 提示。 |
 | Plato Key · `plato_key` | `(none)` | 需 Tela 0.5.19+。可选 Plato Key 投影 `.safetensors`（扫描 `models/plato_keys` 与 `models/text_encoders`），用于搭配更轻量的 Qwen3-VL 2B/4B/8B 文本编码器。 |
 | Keyframe Until · `keyframe_until` | `0.0` | `0` 全程保留关键帧；正值（`0–1`）在 sigma 低于阈值时释放关键帧，仅用于单窗。 |
 | Prompt-Only Refs · `prompt_only_refs` | `""` | 需 Tela 0.5.20+。逗号分隔的图像/视频参考名称、标签或槽位（如 `全局图像 1`、`<Video 1>`、`s0,g0`），仅送入提示词编码器并跳过 Video VAE 与 DiT 参考 token 行。不可用于音频参考及首尾帧/锚定图。 |
@@ -200,11 +201,11 @@
 
 ## Tela Spectral Tracing
 
-将 **Tela Spectral Tracing** 接到 H3 Sampler 的同名输入即可开启自动频域加速（Tela 0.5.23+）。仅支持 `native` 单窗口，可叠加 Spark。多窗口长视频请断开该节点或设为 `off`，采样器将使用引擎默认值。
+将 **Tela Spectral Tracing** 接到 H3 Sampler 的同名输入即可开启自动频域加速（Tela 0.5.23+；`speed` / `speed_fixed` 需 Tela 0.5.24+）。仅支持 `native` 单窗口，可叠加 Spark。多窗口长视频请断开该节点或设为 `off`，采样器将使用引擎默认值。
 
-`on` 根据噪声阈值 Delta（默认 0.01，必须大于 0 且小于 1）自动调整分辨率。Min Scale 为 0 时自动选择，手动值为 (0, 1]。`fixed` 使用 Schedule，例如 `0.65@0,1.0@2` 或潜空间高×宽 `30x52@0,46x80@2`。步号从 0 开始，必须小于实际步数，尺寸只能增大或保持不变。
+`on` 与 `speed` 根据噪声阈值 Delta（默认 `0.01`，范围 `(0, 0.25]`）自动调整分辨率；Min Scale 为 `0` 时自动选择，手动值为 `(0, 1]`。`speed`（Tela 0.5.24+）会在粗步阶段同步用 2D-DCT 压缩密集参考图（`+0 B` 显存、无音频漂移）。`fixed` / `speed_fixed` 使用 Schedule，例如 `0.65@0,1.0@2` 或潜空间高×宽 `30x52@0,46x80@2`（在 Tela 0.5.24+ 自动编码为 `on:<schedule>` / `speed:<schedule>`，在 Tela 0.5.23 保留 `fixed:<schedule>`）。步号从 0 开始，必须小于实际步数，尺寸只能增大或保持不变。
 
-只用一个提示词，避免 `||` 分段。多窗口或 grouped 模式会在采样器插口提示，执行前再次检查。关闭 ControlNet、Guidance 引导阶段和 SLG，并将 Keyframe Until 设为 0。支持 euler、lcm、piflow、res_multistep 和 dpmpp_2m。Render Info 的 `spectral` 记录实际传参，未传时为 null。
+只用一个提示词，避免 `||` 分段。多窗口、grouped 模式、ControlNet 或 LiteCa Step Cache 会在采样器插口提示，执行前再次检查。关闭 ControlNet、LiteCa Step Cache、Guidance 引导阶段和 SLG，并将 Keyframe Until 设为 0。支持 `euler`、`lcm`、`piflow`、`res_multistep` 和 `dpmpp_2m`。Render Info 的 `spectral` 记录实际传参，未传时为 null。
 
 ## Tela Guidance
 
