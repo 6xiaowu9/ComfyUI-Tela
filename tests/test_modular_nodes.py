@@ -495,6 +495,116 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             self.assertEqual(inspected["blocked"], 0)
             self.assertEqual(inspected["repairable"], 0)
 
+    def test_defer_sync_step_timings_and_live_render_info_events(self):
+        import ctypes as c
+        import tempfile
+        import native_worker
+
+        # 1. Verify native_worker measures wall-clock live ms when defer_sync emits stage_ms=0.0
+        #    and returns exact result.step_ms without triggering a timings_match warning.
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cb_holder = {}
+            step_array = (c.c_double * 2)(1250.5, 1180.25)
+            frame_buf = (c.c_uint8 * (5 * 32 * 32 * 3))()
+            latent_buf = (c.c_float * (24 * 2 * 2 * 2))()
+
+            def fake_open_ex(_args, _count, fn, ctx):
+                cb_holder["fn"] = fn
+                cb_holder["ctx"] = ctx
+                return 1
+
+            def fake_get_output_spec(_engine, spec_ptr):
+                spec_ptr._obj.fps = 24.0
+                spec_ptr._obj.latent_c = 24
+                spec_ptr._obj.family = b"h3"
+                return 0
+
+            def fake_render(_engine, _inputs, out_ptr):
+                fn, ctx = cb_holder["fn"], cb_holder["ctx"]
+                ev = native_worker.Progress(stage=native_worker.SAMPLE_START, steps=2)
+                fn(ctx, c.byref(ev))
+                for idx in range(2):
+                    ev = native_worker.Progress(stage=native_worker.STEP_X0, step=idx, steps=2, stage_ms=0.0)
+                    fn(ctx, c.byref(ev))
+                out = out_ptr._obj
+                out.frames = frame_buf
+                out.frame_count = 5
+                out.width = 32
+                out.height = 32
+                out.latent = latent_buf
+                out.latent_floats = len(latent_buf)
+                out.step_ms = step_array
+                out.steps = 2
+                out.peak_bytes = 256 << 20
+                return 0
+
+            fake_api = types.SimpleNamespace(
+                utf8_paths=True,
+                open_ex=fake_open_ex,
+                get_output_spec=fake_get_output_spec,
+                get_audio_latent=None,
+                get_preview_frames=None,
+                render=fake_render,
+                set_progress=lambda *_a: None,
+                error=lambda *_a: b"",
+                close=lambda *_a: None,
+            )
+            job = {
+                "options": ["preview=off"], "width": 32, "height": 32, "frames": 5, "seed": 1,
+                "prompt": "test", "pictures": [], "guides": [], "audio_refs": [], "preview_frames": 0,
+            }
+            clocks = iter([10.0, 10.1, 10.2, 10.2, 11.45, 12.63])
+            with patch.object(native_worker.time, "monotonic", side_effect=lambda: next(clocks)), \
+                    patch.object(native_worker, "_write_outputs", return_value=32000):
+                native_worker.render(directory, job, fake_api)
+            events = [json.loads(line) for line in (directory / "events.ndjson").read_text(encoding="utf-8").splitlines()]
+            step_events = [e for e in events if e["phase"] == "step"]
+            self.assertEqual(len(step_events), 2)
+            self.assertAlmostEqual(step_events[0]["ms"], 1250.0, delta=1.0)
+            self.assertAlmostEqual(step_events[1]["ms"], 1180.0, delta=1.0)
+            self.assertTrue(all(e.get("estimated") for e in step_events))
+            done = [e for e in events if e["phase"] == "done"][0]
+            self.assertTrue(done["timings_match"])
+            self.assertEqual(done["step_ms"], [1250.5, 1180.25])
+
+        # 2. Verify TelaH3Sampler emits full live metadata in start/plan and backfills step_ms into history.
+        n = self.node
+        engine = types.SimpleNamespace(version="0.5.26", root=ROOT, library="libtela")
+        resources = dict(version=engine.version, vram_mib=24000, ram_mib=64000, has_image_tools=True, gpu="RTX 4070 Ti")
+        hidden = types.SimpleNamespace(unique_id="1", dynprompt=None)
+        windows = [("test", 90, 22, "inherit", "inherit", [], [], "2", [], "")]
+        emitted = []
+
+        def fake_worker(_dir, _eng, _job, _plan, report, **_kw):
+            report({"phase": "step", "index": 0, "total": 2, "completed": 1, "step": 1, "steps": 2, "ms": 1200.0, "estimated": True})
+            report({"phase": "step", "index": 1, "total": 2, "completed": 2, "step": 2, "steps": 2, "ms": 1100.0, "estimated": True})
+            return {"phase": "done", "completed": 2, "step_ms": [1250.5, 1180.25]}
+
+        with (patch.object(n.PromptServer.instance, "client_id", "test-client", create=True),
+              patch.object(n.PromptServer.instance, "send_sync", side_effect=lambda _ev, payload, _cid: emitted.append(payload), create=True),
+              patch.object(n.TelaH3Sampler, "hidden", hidden, create=True),
+              patch.object(n, "model_management", InterruptProcessingException=InterruptedError),
+              patch.object(n.system_memory, "virtual_memory_available", return_value=64000 << 20, create=True),
+              patch.object(n.folder_paths, "get_temp_directory", return_value=ROOT, create=True),
+              patch.object(n.backend, "model_path", return_value=Path(__file__)),
+              patch.object(n.headers, "inspect", return_value=dict(capability=None, blocked=0, repairable=0)),
+              patch.object(n.backend, "cuda_device", return_value=0),
+              patch.object(n.runtime, "ensure", return_value=(engine, resources)),
+              patch.object(n.backend, "run_worker", side_effect=fake_worker),
+              patch.object(n.backend, "outputs", return_value=(None, None, None))):
+            summary = n.TelaH3Sampler.execute("ckpt.safetensors", "", "", "", 960, 544, windows, 42, 15).args[-1]
+
+        start_ev = next(e for e in emitted if e.get("phase") == "start")
+        self.assertEqual((start_ev["width"], start_ev["height"], start_ev["steps"], start_ev["seed"]), (960, 544, 15, 42))
+        plan_ev = next(e for e in emitted if e.get("phase") == "plan")
+        self.assertEqual((plan_ev["width"], plan_ev["height"], plan_ev["sampler"], plan_ev["step_count"], plan_ev["total_steps"]),
+                         (960, 544, "euler", 15, 15))
+        timings_ev = next(e for e in emitted if e.get("phase") == "step_timings")
+        self.assertEqual(timings_ev["step_ms"], [1250.5, 1180.25])
+        self.assertEqual([s["ms"] for s in summary["steps"]], [1250.5, 1180.25])
+        self.assertTrue(all("estimated" not in s for s in summary["steps"]))
+
     def test_spectral_conflicts_before_model_access(self):
         n = self.node
         sampler = n.TelaH3Sampler

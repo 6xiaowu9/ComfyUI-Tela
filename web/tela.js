@@ -60,6 +60,10 @@ styles.textContent = `
 .tela-timing-head strong { font-size: 11px; font-weight: 600; margin: 0; color: #cfd9e4; }
 .tela-timing-head p { min-width: 0; overflow: hidden; text-overflow: ellipsis; margin: 0; font-size: 11px; color: #9eb3c7; font-variant-numeric: tabular-nums; }
 .tela-timing canvas { flex: none; width: 100%; height: 64px; display: block; background: transparent; cursor: crosshair; }
+.tela-status-chart { box-sizing: border-box; width: 100%; display: flex; flex-direction: column; gap: 4px; padding: 8px; border-radius: 6px;
+  background: #15191f; border: 1px solid #28303b; font: 11px/1.35 sans-serif; }
+.tela-status-chart[hidden] { display: none; }
+.tela-status-chart canvas { flex: none; width: 100%; height: 84px; display: block; background: transparent; cursor: crosshair; }
 .tela-picker { position: fixed; z-index: 10002; display: flex; flex-direction: column; gap: 3px; max-height: 240px; overflow-y: auto;
   min-width: 240px; max-width: 340px; padding: 5px; background: #232b35; color: #f3f5f7; border: 1px solid #687789; border-radius: 7px; box-shadow: 0 8px 24px rgba(0,0,0,.5); }
 .tela-picker button { flex: none; display: flex; align-items: center; gap: 8px; text-align: left; color: inherit;
@@ -227,7 +231,7 @@ function inspectSelection(node, state) {
 function showStepStatus(viewer, event) {
     const { step, steps, ms, window, windows, joint } = event;
     const scope = joint ? `Joint (${windows} windows)` : window ? `Window ${window}/${windows}` : "Single window";
-    const duration = Number.isFinite(ms) ? `${(ms / 1000).toFixed(2)} s` : "—";
+    const duration = Number.isFinite(ms) && ms > 0 ? `${(ms / 1000).toFixed(2)} s` : "—";
     viewer.setMeta(null, `${scope} · Step ${step}/${steps} · ${duration}`);
 }
 
@@ -1015,6 +1019,225 @@ function formatDurationMs(ms) {
     return `${mins}m ${rem.toFixed(1)}s`;
 }
 
+function stepStats(times, totalSteps = 0) {
+    const measured = (times ?? []).filter(v => Number.isFinite(v) && v > 0);
+    const total = measured.reduce((sum, v) => sum + v, 0);
+    const mean = measured.length ? total / measured.length : 0;
+    const last = measured.length ? measured[measured.length - 1] : null;
+    const completed = (times ?? []).length;
+    const span = Math.max(Number(totalSteps) || 0, completed);
+    const remaining = Math.max(0, span - completed);
+    const eta = measured.length && remaining > 0 ? remaining * mean : null;
+    return { measured, total, mean, last, completed, span, remaining, eta };
+}
+
+function drawStepTimingChart(state) {
+    const { times = [], chart, average } = state;
+    if (!chart) return;
+    const stats = stepStats(times, state.totalSteps);
+    const { measured, total, mean, last, span } = stats;
+    const hoverIdx = Number.isInteger(state.hoverIndex) ? state.hoverIndex : -1;
+    if (average) {
+        if (hoverIdx >= 0 && hoverIdx < span) {
+            const hovered = times[hoverIdx];
+            if (Number.isFinite(hovered) && hovered > 0) {
+                average.textContent = `Step ${hoverIdx + 1}/${span}: ${hovered.toFixed(2)}s · Avg ${mean.toFixed(2)}s`;
+            } else if (measured.length) {
+                average.textContent = `Step ${hoverIdx + 1}/${span}: pending · Avg ${mean.toFixed(2)}s`;
+            } else {
+                average.textContent = `Step ${hoverIdx + 1}/${span}: pending`;
+            }
+        } else if (measured.length) {
+            average.textContent = `Last ${last.toFixed(2)}s · Avg ${mean.toFixed(2)}s · Total ${formatDurationMs(total * 1000)}`;
+        } else if (span > 0) {
+            average.textContent = `0/${span} steps · Avg —`;
+        } else {
+            average.textContent = "Avg: —";
+        }
+        average.title = average.textContent;
+    }
+    const ctx = chart.getContext("2d");
+    if (!ctx) return;
+    const { width, height } = chart;
+    const left = 44;
+    const right = width - 10;
+    const top = 10;
+    const bottom = height - 16;
+    const plotW = Math.max(1, right - left);
+    const plotH = Math.max(1, bottom - top);
+    const axisSpan = Math.max(1, span);
+    const pointX = index => axisSpan === 1 ? left + plotW / 2 : left + (index / (axisSpan - 1)) * plotW;
+
+    ctx.clearRect(0, 0, width, height);
+
+    // Horizontal gridlines
+    ctx.strokeStyle = "#202d3b";
+    ctx.lineWidth = 1;
+    for (const frac of [0, 0.5, 1]) {
+        const gy = Math.round(top + frac * plotH) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(left, gy);
+        ctx.lineTo(right, gy);
+        ctx.stroke();
+    }
+
+    // Fixed X-axis step ticks (1 .. totalSteps)
+    ctx.fillStyle = "#8ea3b8";
+    ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    if (axisSpan >= 1) {
+        const tickSet = new Set([0, axisSpan - 1]);
+        if (axisSpan >= 4) {
+            const tickCount = Math.min(5, axisSpan);
+            for (let t = 1; t < tickCount - 1; t++) {
+                tickSet.add(Math.round((t * (axisSpan - 1)) / (tickCount - 1)));
+            }
+        }
+        const ticks = [...tickSet].sort((a, b) => a - b);
+        for (const idx of ticks) {
+            const x = pointX(idx);
+            ctx.strokeStyle = "rgba(142, 163, 184, 0.22)";
+            ctx.beginPath();
+            ctx.moveTo(Math.round(x) + 0.5, bottom);
+            ctx.lineTo(Math.round(x) + 0.5, bottom + 3);
+            ctx.stroke();
+            const label = String(idx + 1);
+            const tw = ctx.measureText(label).width;
+            const lx = idx === 0 ? left : idx === axisSpan - 1 ? right - tw : Math.max(left, Math.min(right - tw, x - tw / 2));
+            ctx.fillText(label, lx, height - 3);
+        }
+        // Subtle baseline slot markers for all steps when span is reasonable
+        if (axisSpan <= 60) {
+            ctx.fillStyle = "rgba(142, 163, 184, 0.28)";
+            for (let i = 0; i < axisSpan; i++) {
+                if (Number.isFinite(times[i]) && times[i] > 0) continue;
+                ctx.beginPath();
+                ctx.arc(pointX(i), bottom, 1.3, 0, Math.PI * 2);
+                ctx.fill();
+            }
+        }
+    }
+
+    if (!measured.length) {
+        ctx.fillStyle = "#7c91a6";
+        ctx.fillText("—", 4, top + 6);
+        ctx.fillText("0s", 4, bottom + 2);
+        if (span > 0) {
+            const hint = "Waiting for step 1…";
+            const hw = ctx.measureText(hint).width;
+            ctx.fillText(hint, left + Math.max(0, (plotW - hw) / 2), top + plotH / 2 + 3);
+        }
+        return;
+    }
+
+    const max = Math.max(...measured, 0.01) * 1.15;
+    const y = seconds => bottom - (seconds / max) * plotH;
+
+    // Y-axis labels (max, mid, 0s)
+    ctx.fillStyle = "#a9bdcf";
+    const fmtY = v => v >= 10 ? `${v.toFixed(0)}s` : v >= 1 ? `${v.toFixed(1)}s` : `${v.toFixed(2)}s`;
+    ctx.fillText(fmtY(max), 4, top + 6);
+    if (plotH >= 48) ctx.fillText(fmtY(max / 2), 4, top + plotH / 2 + 3);
+    ctx.fillText("0s", 4, bottom + 2);
+
+    // Subtle area fill under measured segments
+    const validIndices = [];
+    for (let i = 0; i < times.length; i++) {
+        if (Number.isFinite(times[i]) && times[i] > 0) validIndices.push(i);
+    }
+    if (validIndices.length > 1) {
+        const grad = ctx.createLinearGradient(0, top, 0, bottom);
+        grad.addColorStop(0, "rgba(116, 212, 186, 0.26)");
+        grad.addColorStop(1, "rgba(116, 212, 186, 0.02)");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.moveTo(pointX(validIndices[0]), bottom);
+        for (const i of validIndices) ctx.lineTo(pointX(i), y(times[i]));
+        ctx.lineTo(pointX(validIndices[validIndices.length - 1]), bottom);
+        ctx.closePath();
+        ctx.fill();
+    }
+
+    // Dashed mean line
+    const meanY = y(mean);
+    ctx.strokeStyle = "#4c6b82";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(left, meanY);
+    ctx.lineTo(right, meanY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Active / hover vertical cursor
+    const activeIdx = hoverIdx >= 0 ? hoverIdx : (state.selectedStep ?? -1);
+    if (activeIdx >= 0 && activeIdx < axisSpan) {
+        const ax = pointX(activeIdx);
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.35)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(ax, top);
+        ctx.lineTo(ax, bottom);
+        ctx.stroke();
+    }
+
+    // Polyline connecting measured steps
+    ctx.strokeStyle = "#74d4ba";
+    ctx.lineWidth = 2;
+    if (validIndices.length > 1) {
+        ctx.beginPath();
+        validIndices.forEach((idx, pos) => {
+            const px = pointX(idx), py = y(times[idx]);
+            if (pos > 0 && idx === validIndices[pos - 1] + 1) ctx.lineTo(px, py);
+            else ctx.moveTo(px, py);
+        });
+        ctx.stroke();
+    }
+
+    // Data point dots
+    for (const idx of validIndices) {
+        const isHighlighted = idx === activeIdx;
+        ctx.fillStyle = isHighlighted ? "#ffffff" : "#74d4ba";
+        ctx.beginPath();
+        ctx.arc(pointX(idx), y(times[idx]), isHighlighted ? 4 : validIndices.length === 1 ? 3.5 : 2.5, 0, Math.PI * 2);
+        ctx.fill();
+    }
+}
+
+function chartStepIndexAt(chart, clientX, span) {
+    const rect = chart.getBoundingClientRect();
+    if (!rect.width || span < 1) return -1;
+    const x = (clientX - rect.left) * (chart.width / rect.width);
+    const left = 44;
+    const right = chart.width - 10;
+    if (span === 1) return 0;
+    const ratio = Math.max(0, Math.min(1, (x - left) / Math.max(1, right - left)));
+    return Math.round(ratio * (span - 1));
+}
+
+function stopStatusTimer(panel) {
+    if (panel?.elapsedTimer != null) {
+        clearInterval(panel.elapsedTimer);
+        panel.elapsedTimer = null;
+    }
+}
+
+function updateStatusElapsed(panel) {
+    if (!panel || panel.startedAt == null) return;
+    const elapsedMs = Math.max(1, (globalThis.performance?.now() ?? Date.now()) - panel.startedAt);
+    const stats = stepStats(panel.times, panel.totalSteps);
+    const parts = [formatDurationMs(elapsedMs)];
+    if (stats.measured.length) parts.push(`avg ${stats.mean.toFixed(2)}s/step`);
+    if (stats.eta != null) parts.push(`ETA ~${formatDurationMs(stats.eta * 1000)}`);
+    panel.timeVal.textContent = parts.join(" · ");
+}
+
+function startStatusTimer(panel) {
+    stopStatusTimer(panel);
+    panel.startedAt = globalThis.performance?.now() ?? Date.now();
+    updateStatusElapsed(panel);
+    panel.elapsedTimer = setInterval(() => updateStatusElapsed(panel), 500);
+}
+
 function attachStatusDisplay(node) {
     const root = document.createElement("section");
     root.className = "tela-tool";
@@ -1056,6 +1279,18 @@ function attachStatusDisplay(node) {
     const sampleVal = kvRow("Sampler");
     const timeVal = kvRow("Elapsed");
 
+    const timingCard = make("section", root);
+    timingCard.className = "tela-status-chart";
+    timingCard.hidden = true;
+    const timingHead = make("div", timingCard);
+    timingHead.className = "tela-timing-head";
+    make("strong", timingHead, "Step Times");
+    const average = make("p", timingHead, "Avg: —");
+    const chart = make("canvas", timingCard);
+    chart.width = 400;
+    chart.height = 84;
+    chart.setAttribute("aria-label", "Step duration line chart");
+
     const resources = make("pre", root, "");
     resources.className = "tela-status-box";
     resources.hidden = true;
@@ -1080,6 +1315,11 @@ function attachStatusDisplay(node) {
     const panel = {
         run: null,
         lastSummary: null,
+        times: [],
+        totalSteps: 0,
+        hoverIndex: -1,
+        startedAt: null,
+        elapsedTimer: null,
         modeBadge,
         setState,
         progress,
@@ -1089,12 +1329,44 @@ function attachStatusDisplay(node) {
         clipVal,
         sampleVal,
         timeVal,
+        timingCard,
+        average,
+        chart,
         resources,
         windows,
         windowSummary,
         windowRows,
         warnings,
         copyBtn,
+    };
+    const resizeChart = () => {
+        const w = Math.round(chart.getBoundingClientRect().width || timingCard.clientWidth || 380);
+        if (w >= 160 && chart.width !== w) {
+            chart.width = w;
+            if (!timingCard.hidden) drawStepTimingChart(panel);
+        }
+    };
+    chart.addEventListener("mousemove", e => {
+        const span = Math.max(panel.totalSteps || 0, panel.times.length);
+        const idx = chartStepIndexAt(chart, e.clientX, span);
+        if (idx !== panel.hoverIndex) {
+            panel.hoverIndex = idx;
+            drawStepTimingChart(panel);
+        }
+    });
+    chart.addEventListener("mouseleave", () => {
+        if (panel.hoverIndex !== -1) {
+            panel.hoverIndex = -1;
+            drawStepTimingChart(panel);
+        }
+    });
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(resizeChart) : null;
+    observer?.observe(timingCard);
+    const previousRemoved = node.onRemoved;
+    node.onRemoved = function () {
+        stopStatusTimer(panel);
+        observer?.disconnect();
+        return previousRemoved?.apply(this, arguments);
     };
     copyBtn.addEventListener("click", async () => {
         if (!panel.lastSummary) return;
@@ -1109,9 +1381,9 @@ function attachStatusDisplay(node) {
     });
     statusPanels.set(node, panel);
     node.addDOMWidget("tela_render_info", "section", root, {
-        serialize: false, hideOnZoom: true, getMinHeight: () => 280,
+        serialize: false, hideOnZoom: true, getMinHeight: () => 340,
     });
-    node.setSize?.([Math.max(node.size?.[0] ?? 0, 440), Math.max(node.size?.[1] ?? 0, 340)]);
+    node.setSize?.([Math.max(node.size?.[0] ?? 0, 440), Math.max(node.size?.[1] ?? 0, 420)]);
 }
 
 function renderStatusPlan(panel, plan, engine, gpu) {
@@ -1160,6 +1432,8 @@ function formatModeBadge(info) {
 
 function renderStatusSummary(panel, summary) {
     if (!summary || typeof summary !== "object") return;
+    stopStatusTimer(panel);
+    panel.startedAt = null;
     panel.lastSummary = summary;
     panel.copyBtn.disabled = false;
     panel.progress.hidden = true;
@@ -1175,7 +1449,25 @@ function renderStatusSummary(panel, summary) {
     panel.clipVal.textContent = [dims, frames ? `${frames}f` : ""].filter(Boolean).join(" · ") + outKind || "—";
     const samplerParts = [summary.sampler, summary.scheduler, summary.step_count != null ? `${summary.step_count} steps` : "", summary.seed != null ? `seed ${summary.seed}` : ""].filter(Boolean);
     panel.sampleVal.textContent = samplerParts.join(" · ") || "—";
+    const summaryTimes = Array.isArray(summary.steps) && summary.steps.length
+        ? summary.steps.map(s => Number.isFinite(s?.ms) && s.ms > 0 ? s.ms / 1000 : null)
+        : Array.isArray(summary.step_ms)
+            ? summary.step_ms.map(ms => Number.isFinite(ms) && ms > 0 ? ms / 1000 : null)
+            : [];
+    panel.times = summaryTimes;
+    panel.totalSteps = Math.max(Number(summary.total_steps) || 0, summaryTimes.length, Number(summary.step_count) || 0);
+    panel.hoverIndex = -1;
+    const stats = stepStats(panel.times, panel.totalSteps);
+    if (panel.totalSteps > 0 || stats.measured.length > 0) {
+        panel.timingCard.hidden = false;
+        const w = Math.round(panel.chart.getBoundingClientRect().width || panel.timingCard.clientWidth || 380);
+        if (w >= 160) panel.chart.width = w;
+        drawStepTimingChart(panel);
+    } else {
+        panel.timingCard.hidden = true;
+    }
     const elapsedParts = [formatDurationMs(summary.worker_ms)];
+    if (stats.measured.length) elapsedParts.push(`avg ${stats.mean.toFixed(2)}s/step`);
     if (summary.startup_ms) elapsedParts.push(`init ${formatDurationMs(summary.startup_ms)}`);
     panel.timeVal.textContent = elapsedParts.join(" · ");
     if (summary.plan) {
@@ -1219,18 +1511,27 @@ function updateStatusPanels(event) {
             if (eventNode ? sourceNode !== eventNode : String(sourceNode.id) !== String(event.node)) continue;
             if (event.phase === "start") {
                 panel.run = event.run;
+                panel.times = [];
+                panel.totalSteps = Number(event.steps) || 0;
+                panel.hoverIndex = -1;
                 panel.warnings.replaceChildren();
                 panel.resources.hidden = true;
                 panel.resources.textContent = "";
                 panel.windows.hidden = true;
                 panel.modeBadge.hidden = true;
                 panel.modelVal.textContent = event.checkpoint || "—";
-                panel.timeVal.textContent = "Running…";
+                panel.engineVal.textContent = "—";
+                panel.clipVal.textContent = event.width && event.height ? `${event.width}×${event.height}` : "—";
+                const initSampler = [event.scheduler, event.steps != null ? `${event.steps} steps` : "", event.seed != null ? `seed ${event.seed}` : ""].filter(Boolean);
+                panel.sampleVal.textContent = initSampler.join(" · ") || "—";
+                startStatusTimer(panel);
                 panel.progress.hidden = false;
                 panel.progress.removeAttribute("value");
                 panel.setState("Running", "warn");
                 panel.msg.className = "tela-tool-msg";
                 panel.msg.textContent = "Planning render…";
+                panel.timingCard.hidden = panel.totalSteps <= 0;
+                if (!panel.timingCard.hidden) drawStepTimingChart(panel);
                 continue;
             }
             if (panel.run != null && event.run != null && panel.run !== event.run) continue;
@@ -1249,35 +1550,82 @@ function updateStatusPanels(event) {
                 else panel.progress.removeAttribute("value");
             } else if (event.phase === "mode") {
                 continue;
-        } else if (event.phase === "plan") {
-            renderStatusPlan(panel, event.plan, event.engine, event.gpu);
-            panel.clipVal.textContent = `${event.plan.input_frames}f · ${event.plan.output}`;
-            panel.msg.textContent = `Planned ${event.plan.input_frames} frames · ${event.plan.windows?.length ?? 1} window(s) · ${event.plan.groups ?? 1} group(s)`;
-        } else if (event.phase === "group") {
-            panel.setState(`Group ${event.group}/${event.groups}`, "warn");
-            panel.msg.textContent = `Rendering group ${event.group} of ${event.groups}…`;
-        } else if (event.phase === "encode" || event.phase === "decode" || event.phase === "output") {
-            const labels = { encode: "Encoding", decode: "Decoding", output: "Writing" };
-            panel.setState(labels[event.phase], "warn");
-            panel.msg.textContent = `${labels[event.phase]}…`;
-        } else if (event.phase === "step") {
-            panel.setState("Sampling", "warn");
-            panel.progress.hidden = false;
-            if (event.total) panel.progress.value = Math.min(1, (event.index + 1) / event.total);
-            const win = event.joint ? `Joint (${event.windows} windows) · ` : event.windows > 1 ? `Window ${event.window}/${event.windows} · ` : "";
-            const stepText = event.step != null && event.steps ? `Step ${event.step}/${event.steps}` : `${event.index + 1}/${event.total}`;
-            const seconds = Number.isFinite(event.ms) ? event.ms / 1000 : event.seconds;
-            const speed = Number.isFinite(seconds) ? ` · ${seconds.toFixed(2)}s` : "";
-            panel.msg.textContent = `${win}${stepText}${speed}`;
-        } else if (event.phase === "warning") {
-            const item = make("p", panel.warnings, `⚠ ${event.message}`);
-            item.className = "tela-tool-msg warn";
-        } else if (event.phase === "cancelled") {
-            panel.progress.hidden = true;
-            panel.setState("Cancelled", "warn");
-            panel.msg.className = "tela-tool-msg warn";
-            panel.msg.textContent = "Render cancelled.";
+            } else if (event.phase === "plan") {
+                renderStatusPlan(panel, event.plan, event.engine, event.gpu);
+                const dims = event.width && event.height ? `${event.width}×${event.height}` : "";
+                const frames = event.frames ?? event.plan?.input_frames;
+                panel.clipVal.textContent = [dims, frames ? `${frames}f` : "", event.plan?.output].filter(Boolean).join(" · ") || "—";
+                const samplerParts = [event.sampler, event.scheduler, event.step_count != null ? `${event.step_count} steps` : "", event.seed != null ? `seed ${event.seed}` : ""].filter(Boolean);
+                if (samplerParts.length) panel.sampleVal.textContent = samplerParts.join(" · ");
+                const plannedSteps = Number(event.total_steps) || Number(event.step_count) || 0;
+                if (plannedSteps > 0) {
+                    panel.totalSteps = plannedSteps;
+                    panel.timingCard.hidden = false;
+                    const w = Math.round(panel.chart.getBoundingClientRect().width || panel.timingCard.clientWidth || 380);
+                    if (w >= 160) panel.chart.width = w;
+                    drawStepTimingChart(panel);
+                }
+                panel.msg.textContent = `Planned ${event.plan.input_frames} frames · ${event.plan.windows?.length ?? 1} window(s) · ${event.plan.groups ?? 1} group(s)`;
+            } else if (event.phase === "group") {
+                panel.setState(`Group ${event.group}/${event.groups}`, "warn");
+                panel.msg.textContent = `Rendering group ${event.group} of ${event.groups}…`;
+            } else if (event.phase === "encode" || event.phase === "decode" || event.phase === "output" || event.phase === "sample" || event.phase === "calibrate") {
+                const labels = { encode: "Encoding", sample: "Sampling", decode: "Decoding", output: "Writing", calibrate: "Calibrating" };
+                panel.setState(labels[event.phase], "warn");
+                if (event.phase === "sample" && Number(event.total) > 0 && !panel.totalSteps) {
+                    panel.totalSteps = Number(event.total);
+                    panel.timingCard.hidden = false;
+                    drawStepTimingChart(panel);
+                }
+                panel.msg.textContent = `${labels[event.phase]}…`;
+            } else if (event.phase === "step") {
+                panel.setState("Sampling", "warn");
+                panel.progress.hidden = false;
+                const seconds = Number.isFinite(event.ms) && event.ms > 0 ? event.ms / 1000 : null;
+                const slot = Number.isInteger(event.completed) && event.completed > 0 ? event.completed - 1 : panel.times.length;
+                while (panel.times.length < slot) panel.times.push(null);
+                panel.times[slot] = seconds;
+                if (Number(event.total) > 0 && panel.totalSteps < Number(event.total)) {
+                    panel.totalSteps = Math.max(panel.totalSteps, Number(event.total));
+                }
+                if (panel.totalSteps < panel.times.length) panel.totalSteps = panel.times.length;
+                const progressDenom = panel.totalSteps || Number(event.total) || 1;
+                panel.progress.value = Math.min(1, panel.times.length / progressDenom);
+                panel.timingCard.hidden = false;
+                drawStepTimingChart(panel);
+                updateStatusElapsed(panel);
+                const stats = stepStats(panel.times, panel.totalSteps);
+                const win = event.joint ? `Joint (${event.windows} windows) · ` : event.windows > 1 ? `Window ${event.window}/${event.windows} · ` : "";
+                const stepText = event.step != null && event.steps ? `Step ${event.step}/${event.steps}` : `Step ${panel.times.length}/${progressDenom}`;
+                const parts = [`${win}${stepText}`];
+                if (seconds !== null) parts.push(`Last ${seconds.toFixed(2)}s`);
+                if (stats.measured.length) parts.push(`Avg ${stats.mean.toFixed(2)}s`);
+                if (stats.eta != null) parts.push(`ETA ~${formatDurationMs(stats.eta * 1000)}`);
+                panel.msg.textContent = parts.join(" · ");
+            } else if (event.phase === "step_timings") {
+                const offset = Number(event.offset) || 0;
+                const list = Array.isArray(event.step_ms) ? event.step_ms : [];
+                for (let i = 0; i < list.length; i++) {
+                    const ms = list[i];
+                    const idx = offset + i;
+                    while (panel.times.length <= idx) panel.times.push(null);
+                    panel.times[idx] = Number.isFinite(ms) && ms > 0 ? ms / 1000 : null;
+                }
+                if (Number(event.total_steps) > 0) panel.totalSteps = Math.max(panel.totalSteps, Number(event.total_steps));
+                panel.timingCard.hidden = false;
+                drawStepTimingChart(panel);
+                updateStatusElapsed(panel);
+            } else if (event.phase === "warning") {
+                const item = make("p", panel.warnings, `⚠ ${event.message}`);
+                item.className = "tela-tool-msg warn";
+            } else if (event.phase === "cancelled") {
+                stopStatusTimer(panel);
+                panel.progress.hidden = true;
+                panel.setState("Cancelled", "warn");
+                panel.msg.className = "tela-tool-msg warn";
+                panel.msg.textContent = "Render cancelled.";
             } else if (event.phase === "error") {
+                stopStatusTimer(panel);
                 panel.progress.hidden = true;
                 panel.setState("Error", "err");
                 panel.msg.className = "tela-tool-msg err";
@@ -1428,15 +1776,8 @@ function attachPreview(node) {
     });
 
     const chartStepAt = event => {
-        if (!viewer.times.length) return -1;
-        const rect = chart.getBoundingClientRect();
-        const relX = (event.clientX - rect.left) / Math.max(1, rect.width) * chart.width;
-        const left = 44;
-        const right = chart.width - 8;
-        if (relX < left - 6 || relX > right + 6) return -1;
-        if (viewer.times.length === 1) return 0;
-        const ratio = Math.max(0, Math.min(1, (relX - left) / (right - left)));
-        return Math.round(ratio * (viewer.times.length - 1));
+        const span = Math.max(viewer.totalSteps || 0, viewer.times.length);
+        return span ? chartStepIndexAt(chart, event.clientX, span) : -1;
     };
 
     chart.addEventListener("mousemove", event => {
@@ -1534,110 +1875,14 @@ function attachPreview(node) {
 }
 
 function showTiming(viewer, event) {
-    if (event) viewer.times.push(Number.isFinite(event.ms) ? event.ms / 1000 : null);
-    const { times, chart } = viewer;
-    const total = times.reduce((sum, seconds) => sum + seconds, 0);
-    const measured = times.filter(Number.isFinite);
-    const mean = measured.length ? total / measured.length : 0;
-    const last = measured.at(-1);
-    if (Number.isFinite(times[viewer.hoverIndex])) {
-        viewer.average.textContent = `Step ${viewer.hoverIndex + 1}: ${times[viewer.hoverIndex].toFixed(2)}s · Avg ${mean.toFixed(2)}s`;
-    } else if (measured.length) {
-        viewer.average.textContent = `Last ${last.toFixed(2)}s · Avg ${mean.toFixed(2)}s · Total ${total.toFixed(1)}s`;
-    } else {
-        viewer.average.textContent = "Avg: —";
+    if (event) {
+        const seconds = Number.isFinite(event.ms) && event.ms > 0 ? event.ms / 1000 : null;
+        const slot = Number.isInteger(event.completed) && event.completed > 0 ? event.completed - 1 : viewer.times.length;
+        while (viewer.times.length < slot) viewer.times.push(null);
+        viewer.times[slot] = seconds;
+        if (Number(event.total) > 0) viewer.totalSteps = Math.max(viewer.totalSteps || 0, Number(event.total));
     }
-    viewer.average.title = viewer.average.textContent;
-    const ctx = chart.getContext("2d");
-    if (!ctx) return;
-    const { width, height } = chart;
-    const left = 44;
-    const right = width - 8;
-    const top = 8;
-    const bottom = height - 14;
-    ctx.clearRect(0, 0, width, height);
-    ctx.strokeStyle = "#202d3b";
-    ctx.lineWidth = 1;
-    for (const frac of [0, 0.5, 1]) {
-        const gy = Math.round(top + frac * (bottom - top)) + 0.5;
-        ctx.beginPath();
-        ctx.moveTo(left, gy);
-        ctx.lineTo(right, gy);
-        ctx.stroke();
-    }
-    if (!measured.length) return;
-    const max = Math.max(...measured, 0.001) * 1.12;
-    const y = seconds => bottom - (seconds / max) * (bottom - top);
-    const pointX = index => times.length === 1 ? left + (right - left) / 2 : left + index / (times.length - 1) * (right - left);
-
-    // Subtle area fill under curve
-    if (times.length > 1 && measured.length === times.length) {
-        const grad = ctx.createLinearGradient(0, top, 0, bottom);
-        grad.addColorStop(0, "rgba(116, 212, 186, 0.24)");
-        grad.addColorStop(1, "rgba(116, 212, 186, 0.01)");
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.moveTo(pointX(0), bottom);
-        times.forEach((seconds, index) => ctx.lineTo(pointX(index), y(seconds)));
-        ctx.lineTo(pointX(times.length - 1), bottom);
-        ctx.closePath();
-        ctx.fill();
-    }
-
-    // Mean line
-    const meanY = y(mean);
-    ctx.strokeStyle = "#4c6b82";
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath();
-    ctx.moveTo(left, meanY);
-    ctx.lineTo(right, meanY);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // Active / hover vertical cursor
-    const activeIdx = viewer.hoverIndex >= 0 ? viewer.hoverIndex : viewer.selectedStep;
-    if (activeIdx !== null && activeIdx >= 0 && activeIdx < times.length) {
-        const ax = pointX(activeIdx);
-        ctx.strokeStyle = "rgba(255, 255, 255, 0.35)";
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(ax, top);
-        ctx.lineTo(ax, bottom);
-        ctx.stroke();
-    }
-
-    // Axis labels
-    ctx.fillStyle = "#a9bdcf";
-    ctx.font = "10px sans-serif";
-    ctx.fillText(`${max.toFixed(1)}s`, 4, top + 6);
-    ctx.fillText("0s", 4, bottom + 2);
-    ctx.fillText("1", left, height - 2);
-    if (times.length > 1) {
-        const endLabel = String(times.length);
-        ctx.fillText(endLabel, right - ctx.measureText(endLabel).width, height - 2);
-    }
-
-    // Line & points
-    ctx.strokeStyle = "#74d4ba";
-    ctx.lineWidth = 2;
-    if (times.length > 1) {
-        ctx.beginPath();
-        times.forEach((seconds, index) => {
-            if (seconds === null) return;
-            const x = pointX(index);
-            if (index && times[index - 1] !== null) ctx.lineTo(x, y(seconds));
-            else ctx.moveTo(x, y(seconds));
-        });
-        ctx.stroke();
-    }
-    times.forEach((seconds, index) => {
-        if (seconds === null) return;
-        const isHighlighted = index === activeIdx;
-        ctx.fillStyle = isHighlighted ? "#ffffff" : "#74d4ba";
-        ctx.beginPath();
-        ctx.arc(pointX(index), y(seconds), isHighlighted ? 4 : times.length === 1 ? 3.5 : 2.2, 0, Math.PI * 2);
-        ctx.fill();
-    });
+    drawStepTimingChart(viewer);
 }
 
 function previewFrames(data) {
@@ -1716,6 +1961,7 @@ function updateViewers(event) {
             viewer.setMeta(null, "Starting…");
             viewer.frameCounter.textContent = "—";
             viewer.times = [];
+            viewer.totalSteps = Number(event.steps) || 0;
             viewer.snapshots = [];
             viewer.selectedSnapshot = -1;
             viewer.selectedStep = null;
@@ -1724,6 +1970,12 @@ function updateViewers(event) {
             viewer.paused = false;
             viewer.syncControls();
             showTiming(viewer);
+        } else if (viewer.run === event.run && event.phase === "plan") {
+            const planned = Number(event.total_steps) || Number(event.step_count) || 0;
+            if (planned > 0) {
+                viewer.totalSteps = planned;
+                showTiming(viewer);
+            }
         } else if (viewer.run === event.run && event.phase === "preview") {
             while (viewer.snapshots.length && viewer.snapshots[0].completed < event.history_start) {
                 viewer.snapshots.shift();
@@ -1740,6 +1992,17 @@ function updateViewers(event) {
         } else if (viewer.run === event.run && event.phase === "step") {
             if (viewer.live && !viewer.snapshots.length) showStepStatus(viewer, event);
             showTiming(viewer, event);
+        } else if (viewer.run === event.run && event.phase === "step_timings") {
+            const offset = Number(event.offset) || 0;
+            const list = Array.isArray(event.step_ms) ? event.step_ms : [];
+            for (let i = 0; i < list.length; i++) {
+                const ms = list[i];
+                const idx = offset + i;
+                while (viewer.times.length <= idx) viewer.times.push(null);
+                viewer.times[idx] = Number.isFinite(ms) && ms > 0 ? ms / 1000 : null;
+            }
+            if (Number(event.total_steps) > 0) viewer.totalSteps = Math.max(viewer.totalSteps || 0, Number(event.total_steps));
+            showTiming(viewer);
         } else if (viewer.run === event.run && ["error", "cancelled", "preview_error"].includes(event.phase)) {
             viewer.setMeta(null, event.message || "Sampling cancelled");
             if (!viewer.snapshots.length && event.message) viewer.placeholder.textContent = event.message;
@@ -3294,6 +3557,7 @@ app.registerExtension({
                 const preview = message?.tela_preview?.[0];
                 if (viewer && preview) {
                     viewer.times = [];
+                    viewer.totalSteps = Array.isArray(preview.steps) ? preview.steps.length : 0;
                     const snapshots = Array.isArray(preview.history) && preview.history.length
                         ? preview.history
                         : (preview.frames?.length || preview.image ? [preview] : []);

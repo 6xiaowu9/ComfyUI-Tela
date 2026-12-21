@@ -410,23 +410,41 @@ def render(directory, job, api):
             events.write(json.dumps(data, allow_nan=False) + "\n")
 
         times = []
+        raw_native_times = []
+        sample_clock = None
         callback_error = None
         stages = {ENCODE_START: "encode", SAMPLE_START: "sample", DECODE_START: "decode", CALIBRATE: "calibrate"}
 
         @CALLBACK
         def progress(_context, pointer):
-            nonlocal callback_error, preview_frames, captured
+            nonlocal callback_error, preview_frames, captured, sample_clock
             if not pointer:
                 return
             ev = pointer.contents
             try:
                 if ev.stage in stages:
+                    if ev.stage == SAMPLE_START:
+                        sample_clock = time.monotonic()
                     emit({"phase": stages[ev.stage], "total": ev.steps})
                 elif ev.stage == STEP_X0:
-                    ms = ev.stage_ms if math.isfinite(ev.stage_ms) and ev.stage_ms >= 0 else None
+                    now = time.monotonic()
+                    native_ms = ev.stage_ms if math.isfinite(ev.stage_ms) and ev.stage_ms > 0 else None
+                    raw_native_times.append(native_ms)
+                    if native_ms is not None:
+                        ms = native_ms
+                        estimated = False
+                    elif sample_clock is not None:
+                        ms = round(max(0.0, (now - sample_clock) * 1000.0), 3)
+                        estimated = True
+                    else:
+                        ms = None
+                        estimated = False
+                    sample_clock = now
                     times.append(ms)
                     step = {"phase": "step", "index": ev.step, "total": ev.steps,
                             "completed": len(times), "ms": ms}
+                    if estimated:
+                        step["estimated"] = True
                     try:
                         if preview_frames and engine and not (directory / "preview.disabled").exists():
                             step["preview"] = _capture_preview(api, engine, directory, len(times), job, np)
@@ -465,28 +483,31 @@ def render(directory, job, api):
             if (spec.family, spec.latent_c, spec.fps) != (b"h3", 24, 24):
                 raise RuntimeError("Select a Tela-compatible MiniMax H3 audio-video checkpoint.")
             result = Outputs()
+            sample_clock = time.monotonic()
             if api.render(engine, c.byref(inputs), c.byref(result)):
                 raise RuntimeError(_native_error(api, engine))
             if callback_error:
                 raise RuntimeError(f"Tela callback transport failed: {callback_error}")
             if preview_frames and not captured:
                 emit({"phase": "preview_error", "message": "Tela returned no native TAEH3 frames. Check the model and engine log."})
-            native_times = [result.step_ms[i] for i in range(result.steps)] if result.step_ms else []
-            timings_match = len(native_times) == len(times) and all(
-                observed is not None and math.isclose(observed, returned, abs_tol=0.1)
-                for observed, returned in zip(times, native_times)
+            native_times = [round(float(result.step_ms[i]), 3) for i in range(result.steps)] if result.step_ms else []
+            # Tela's defer_sync path emits stage_ms=0.0 during STEP_X0 and populates result.step_ms after GPU sync.
+            timings_match = len(native_times) == len(raw_native_times) and all(
+                observed is None or math.isclose(observed, returned, abs_tol=0.1)
+                for observed, returned in zip(raw_native_times, native_times)
             )
             emit({"phase": "output"})
             if job.get("dub"):
                 rate, out_w, out_h, out_frames = _write_dub_outputs(directory, result, np)
                 emit({"phase": "done", "open_ms": open_ms, "audio_rate": rate, "width": out_w, "height": out_h,
-                      "frames": out_frames, "completed": len(native_times),
+                      "frames": out_frames, "completed": len(native_times), "step_ms": native_times,
                       "timings_match": timings_match, "peak_mib": round(result.peak_bytes / 1048576)})
             else:
                 audio_latent = _audio_latent(api, engine, np) if job.get("archive_latents") else None
                 rate = _write_outputs(directory, job, result, np, audio_latent)
                 emit({"phase": "done", "open_ms": open_ms, "audio_rate": rate, "completed": len(native_times),
-                      "timings_match": timings_match, "peak_mib": round(result.peak_bytes / 1048576)})
+                      "step_ms": native_times, "timings_match": timings_match,
+                      "peak_mib": round(result.peak_bytes / 1048576)})
         finally:
             api.set_progress(engine, CALLBACK(), None)
             api.close(engine)

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -1104,7 +1105,8 @@ class TelaH3Sampler(io.ComfyNode):
             model_management.throw_exception_if_processing_interrupted()
             report(event)
 
-        report({"phase": "start", "checkpoint": checkpoint})
+        report({"phase": "start", "checkpoint": checkpoint, "width": width, "height": height,
+                "seed": seed, "steps": steps, "scheduler": scheduler})
         try:
             nodes = _prompt_node_map(cls.hidden.dynprompt)
             slots = {slot for node in nodes.values() for link in (node.get("inputs") or {}).values()
@@ -1618,7 +1620,25 @@ class TelaH3Sampler(io.ComfyNode):
                         "Actual weight spill depends on native residency. Check TELA_SPILL_DIR."})
             plan_view.update(groups=len(groups), output="video" if file_output else "images",
                              disk_mib=sum(v["needed"] for v in volumes) // sampling.MIB, volumes=volumes)
-            report({"phase": "plan", "plan": plan_view, "engine": resources["version"], "gpu": resources.get("gpu")})
+            total_steps = sum(len(g.plan.windows) for g in groups) * step_count
+            report({"phase": "plan", "plan": plan_view, "engine": resources["version"], "gpu": resources.get("gpu"),
+                    "width": width, "height": height, "frames": frames, "sampler": sampler,
+                    "scheduler": scheduler, "step_count": step_count, "total_steps": total_steps,
+                    "seed": seed, "spectral": spectral_wire, "step_cache": effective_step_cache})
+
+            def backfill_step_timings(offset, step_ms):
+                if not step_ms:
+                    return
+                clean = [round(float(ms), 3) for ms in step_ms
+                         if isinstance(ms, (int, float)) and not isinstance(ms, bool) and math.isfinite(ms) and ms >= 0]
+                if not clean:
+                    return
+                for idx, ms in enumerate(clean):
+                    pos = offset + idx
+                    if pos < len(history):
+                        history[pos]["ms"] = ms
+                        history[pos].pop("estimated", None)
+                report({"phase": "step_timings", "offset": offset, "step_ms": clean, "total_steps": total_steps})
             with tempfile.TemporaryDirectory(prefix="comfy-tela-", dir=temp) as job_dir:
                 directory = Path(job_dir)
                 refs, guide_files, audio_files, extras = [], [], [], []
@@ -1688,6 +1708,7 @@ class TelaH3Sampler(io.ComfyNode):
                 video = None
                 if not file_output:
                     result = backend.run_worker(directory, engine, job, plan, report, **preview_options)
+                    backfill_step_timings(0, result.get("step_ms"))
                     outputs = backend.outputs(directory, result, frames, fixed, audio_mode=audio_mode)
                 else:
                     job["return_latent"] = return_latent
@@ -1763,6 +1784,7 @@ class TelaH3Sampler(io.ComfyNode):
                         done = backend.run_group(workdir, engine, settings, group.plan, progress,
                                                  retry=grouped and retry_group_oom, reserve=(vram_reserve, ram_reserve),
                                                  **preview_options)
+                        backfill_step_timings(step_base, done.get("step_ms"))
                         step_base += done["completed"]
                         if return_latent:
                             (workdir / "latent.npy").replace(directory / "latent.npy")
@@ -1784,8 +1806,8 @@ class TelaH3Sampler(io.ComfyNode):
                                                           return_audio="1" in slots, return_latent=return_latent)
             summary = {**result, "run": execution, "checkpoint": model.name, "gpu": resources.get("gpu"),
                        "width": width, "height": height, "frames": frames, "seed": seed, "sampler": sampler,
-                       "scheduler": scheduler, "step_count": step_count, "spectral": spectral_wire,
-                       "step_cache": effective_step_cache,
+                       "scheduler": scheduler, "step_count": step_count, "total_steps": total_steps,
+                       "spectral": spectral_wire, "step_cache": effective_step_cache,
                        "mode": mode, "capability": capability, "unpruned_adaln": bool(report_quant.get("unpruned_adaln")),
                        "controlnet": controlnet is not None, "guidance": guidance_opt, "slg": slg_opt,
                        "audio_mode": audio_mode, "reference_selection": reference_selection,
