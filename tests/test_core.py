@@ -75,6 +75,8 @@ class PreviewCaptureTests(unittest.TestCase):
                 events = [json.loads(line) for line in (directory / "events.ndjson").read_text().splitlines()]
                 errors = [e for e in events if e["phase"] == "preview_error"]
                 self.assertEqual(len(errors), int(mode in ("missing", "empty", "invalid")))
+                diagnostics = [e for e in events if e["phase"] == "preview_diagnostic"]
+                self.assertEqual(len(diagnostics), int(mode == "empty"))
                 self.assertEqual(events[-1]["phase"], "done")
                 np.testing.assert_array_equal(np.load(directory / "frames.npy"), final)
                 path = directory / "preview-1.npy"

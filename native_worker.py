@@ -463,7 +463,7 @@ def render(directory, job, api):
                                     f"opt={opt_str})"
                                 )
                                 print(f"[comfyui-tela] {msg}", file=sys.stderr, flush=True)
-                                emit({"phase": "preview_error", "message": msg})
+                                emit({"phase": "preview_diagnostic", "message": msg})
                     except (OSError, RuntimeError, ValueError, MemoryError, OverflowError) as error:
                         preview_frames = 0
                         emit({"phase": "preview_error", "message": str(error)})
