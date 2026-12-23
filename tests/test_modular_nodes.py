@@ -741,5 +741,52 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             self.assertEqual(resp.data["phase"], "cancelling")
 
 
+    def test_preview_chart_hidpi_and_multiwindow_fallback(self):
+        js = (Path(__file__).resolve().parents[1] / "web" / "tela.js").read_text(encoding="utf-8")
+        self.assertNotIn("function showTiming(", js)
+        self.assertNotIn(".tela-timing {", js)
+        self.assertIn("function syncChartCanvas(", js)
+        self.assertIn("ctx.setTransform(dpr, 0, 0, dpr, 0, 0);", js)
+        self.assertIn("const eventNode = findGraphNode(event.node);", js)
+
+        import ctypes as c
+        import tempfile
+        import native_worker
+
+        saved = {}
+
+        class FakeCtypesLib:
+            @staticmethod
+            def as_array(ptr, shape):
+                return ("array", shape, bool(ptr))
+
+        class FakeNP:
+            ctypeslib = FakeCtypesLib()
+
+            @staticmethod
+            def save(path, arr, allow_pickle=False):
+                saved["path"] = Path(path)
+                saved["arr"] = arr
+
+        class FakeAPI:
+            @staticmethod
+            def get_preview_frames(engine, rgb_p, count_p, w_p, h_p, _):
+                return 0
+
+        buf = (c.c_uint8 * (1 * 8 * 16 * 3))()
+        ev = native_worker.Progress()
+        ev.decoded_rgb = c.cast(buf, native_worker.RGB)
+        ev.decoded_w = 16
+        ev.decoded_h = 8
+        with tempfile.TemporaryDirectory() as tmp:
+            ok = native_worker._capture_preview(
+                FakeAPI(), object(), Path(tmp), 3,
+                {"frames": 90, "width": 64, "height": 64, "preview_frames": 16},
+                FakeNP(), ev,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(saved["path"].name, "preview-3.npy")
+        self.assertEqual(saved["arr"], ("array", (1, 8, 16, 3), True))
+
 if __name__ == "__main__":
     unittest.main()

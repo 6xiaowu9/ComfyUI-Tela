@@ -1,6 +1,7 @@
 """ComfyUI nodes and in-node controls."""
 
 import asyncio
+import gc
 import json
 import math
 import os
@@ -640,6 +641,7 @@ class TelaRelayVSR(io.ComfyNode):
         model_management.throw_exception_if_processing_interrupted()
         model_management.free_memory(1e30, model_management.get_torch_device())
         model_management.soft_empty_cache()
+        gc.collect()
         engine, resources = runtime.ensure(device)
         minimum = 20 if scale == "x4" else 19
         if (runtime._supported_patch(engine.version) or 0) < minimum:
@@ -795,6 +797,7 @@ class TelaVideoDub(io.ComfyNode):
         model_management.throw_exception_if_processing_interrupted()
         model_management.free_memory(1e30, model_management.get_torch_device())
         model_management.soft_empty_cache()
+        gc.collect()
         engine, resources = runtime.ensure(device)
         engine_patch = runtime._supported_patch(engine.version)
         if engine_patch is None or engine_patch < 21:
@@ -1086,6 +1089,7 @@ class TelaH3Sampler(io.ComfyNode):
         def report(event):
             nonlocal preview_error
             if event["phase"] == "preview":
+                preview_error = None
                 preview_history.append({key: value for key, value in event.items() if key != "phase"})
                 if len(preview_history) > PREVIEW_HISTORY_LIMIT:
                     preview_history.pop(0)
@@ -1422,6 +1426,7 @@ class TelaH3Sampler(io.ComfyNode):
             model_management.throw_exception_if_processing_interrupted()
             model_management.free_memory(1e30, model_management.get_torch_device())
             model_management.soft_empty_cache()
+            gc.collect()
             engine, resources = runtime.ensure(device, install_report)
             engine_patch = runtime._supported_patch(engine.version)
             preview_model = None
@@ -1648,6 +1653,12 @@ class TelaH3Sampler(io.ComfyNode):
                         ref_image_size=ref_image_size, target_megapixels=target_mp,
                         frame_pins=frame_pins, native_hybrid=native_hybrid,
                     )
+                    if not resume_root:
+                        pictures = []
+                        guides = []
+                        audio_refs = []
+                        first = last = None
+                        gc.collect()
                 options = [
                     f"checkpoint={model.resolve()}", f"text-encoder={text.resolve()}", f"video-vae={vae.resolve()}",
                     f"video-vae-decode={vae.resolve()}",
@@ -1788,6 +1799,7 @@ class TelaH3Sampler(io.ComfyNode):
                         step_base += done["completed"]
                         if return_latent:
                             (workdir / "latent.npy").replace(directory / "latent.npy")
+                        gc.collect()
                         return done
 
                     track = None

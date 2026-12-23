@@ -55,11 +55,9 @@ styles.textContent = `
 .tela-preview-scrub { position: absolute; left: 8px; right: 8px; bottom: 4px; width: calc(100% - 16px); height: 12px; margin: 0; }
 .tela-preview-live { font-weight: 600; letter-spacing: .3px; }
 .tela-preview-live.is-live { background: rgba(38, 89, 72, .85) !important; border-color: #469b7f !important; color: #e6fff6 !important; }
-.tela-timing { box-sizing: border-box; flex: 0 0 88px; width: 100%; display: flex; flex-direction: column; gap: 2px; padding: 2px 6px 4px; color: var(--input-text, #e8e8e8); font: 11px/1.3 sans-serif; }
 .tela-timing-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; white-space: nowrap; font-size: 11px; }
 .tela-timing-head strong { font-size: 11px; font-weight: 600; margin: 0; color: #cfd9e4; }
 .tela-timing-head p { min-width: 0; overflow: hidden; text-overflow: ellipsis; margin: 0; font-size: 11px; color: #9eb3c7; font-variant-numeric: tabular-nums; }
-.tela-timing canvas { flex: none; width: 100%; height: 64px; display: block; background: transparent; cursor: crosshair; }
 .tela-status-chart { box-sizing: border-box; width: 100%; display: flex; flex-direction: column; gap: 4px; padding: 8px; border-radius: 6px;
   background: #15191f; border: 1px solid #28303b; font: 11px/1.35 sans-serif; }
 .tela-status-chart[hidden] { display: none; }
@@ -164,8 +162,6 @@ styles.textContent = `
 .tela-local-group { display: flex; flex-direction: column; gap: 6px; padding: 8px; border-radius: 6px;
   background: #15191f; border: 1px dashed #343e4c; transition: border-color .15s, background .15s; }
 .tela-local-group.drag-over { border-color: #74d4ba; background: rgba(116, 212, 186, .08); }
-.tela-status-box { padding: 7px 8px; border-radius: 6px; background: #15191f; border: 1px solid #28303b;
-  font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: #d6dfe9; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
 .tela-status-details { border-radius: 6px; background: #15191f; border: 1px solid #28303b; padding: 6px 8px; }
 .tela-status-details summary { cursor: pointer; font-size: 11.5px; color: #cfd9e4; user-select: none; }
 .tela-status-table { width: 100%; margin-top: 6px; border-collapse: collapse; font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
@@ -1031,9 +1027,31 @@ function stepStats(times, totalSteps = 0) {
     return { measured, total, mean, last, completed, span, remaining, eta };
 }
 
+function syncChartCanvas(state) {
+    const chart = state?.chart;
+    if (!chart) return false;
+    const cssW = Math.max(160, Math.round(chart.clientWidth || (state.timingCard?.clientWidth ? state.timingCard.clientWidth - 16 : 380)));
+    const cssH = Math.max(48, Math.round(chart.clientHeight || 84));
+    const zoom = Math.max(1, Number(app.canvas?.ds?.scale) || 1);
+    const dpr = Math.min(4, Math.max(2, (window.devicePixelRatio || 1) * zoom));
+    const backingW = Math.max(1, Math.round(cssW * dpr));
+    const backingH = Math.max(1, Math.round(cssH * dpr));
+    const changed = chart.width !== backingW || chart.height !== backingH
+        || chart._logicalWidth !== cssW || chart._logicalHeight !== cssH || chart._dpr !== dpr;
+    if (changed) {
+        chart.width = backingW;
+        chart.height = backingH;
+        chart._logicalWidth = cssW;
+        chart._logicalHeight = cssH;
+        chart._dpr = dpr;
+    }
+    return changed;
+}
+
 function drawStepTimingChart(state) {
     const { times = [], chart, average } = state;
     if (!chart) return;
+    syncChartCanvas(state);
     const stats = stepStats(times, state.totalSteps);
     const { measured, total, mean, last, span } = stats;
     const hoverIdx = Number.isInteger(state.hoverIndex) ? state.hoverIndex : -1;
@@ -1058,7 +1076,9 @@ function drawStepTimingChart(state) {
     }
     const ctx = chart.getContext("2d");
     if (!ctx) return;
-    const { width, height } = chart;
+    const width = chart._logicalWidth || chart.clientWidth || 400;
+    const height = chart._logicalHeight || chart.clientHeight || 84;
+    const dpr = chart._dpr || 1;
     const left = 44;
     const right = width - 10;
     const top = 10;
@@ -1068,6 +1088,7 @@ function drawStepTimingChart(state) {
     const axisSpan = Math.max(1, span);
     const pointX = index => axisSpan === 1 ? left + plotW / 2 : left + (index / (axisSpan - 1)) * plotW;
 
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
     // Horizontal gridlines
@@ -1206,9 +1227,10 @@ function drawStepTimingChart(state) {
 function chartStepIndexAt(chart, clientX, span) {
     const rect = chart.getBoundingClientRect();
     if (!rect.width || span < 1) return -1;
-    const x = (clientX - rect.left) * (chart.width / rect.width);
+    const logicalW = chart._logicalWidth || chart.clientWidth || chart.width;
+    const x = (clientX - rect.left) * (logicalW / rect.width);
     const left = 44;
-    const right = chart.width - 10;
+    const right = logicalW - 10;
     if (span === 1) return 0;
     const ratio = Math.max(0, Math.min(1, (x - left) / Math.max(1, right - left)));
     return Math.round(ratio * (span - 1));
@@ -1261,7 +1283,7 @@ function attachStatusDisplay(node) {
     progress.className = "tela-progress";
     progress.hidden = true;
 
-    const msg = make("p", root, "Connect Render Info from Tela H3 Sampler to inspect status, plan, resources, and warnings.");
+    const msg = make("p", root, "Connect Render Info from Tela H3 Sampler to inspect status, plan, and warnings.");
     msg.className = "tela-tool-msg";
 
     const kv = make("div", root);
@@ -1290,10 +1312,6 @@ function attachStatusDisplay(node) {
     chart.width = 400;
     chart.height = 84;
     chart.setAttribute("aria-label", "Step duration line chart");
-
-    const resources = make("pre", root, "");
-    resources.className = "tela-status-box";
-    resources.hidden = true;
 
     const windows = make("details", root);
     windows.className = "tela-status-details";
@@ -1332,7 +1350,6 @@ function attachStatusDisplay(node) {
         timingCard,
         average,
         chart,
-        resources,
         windows,
         windowSummary,
         windowRows,
@@ -1340,11 +1357,7 @@ function attachStatusDisplay(node) {
         copyBtn,
     };
     const resizeChart = () => {
-        const w = Math.round(chart.getBoundingClientRect().width || timingCard.clientWidth || 380);
-        if (w >= 160 && chart.width !== w) {
-            chart.width = w;
-            if (!timingCard.hidden) drawStepTimingChart(panel);
-        }
+        if (syncChartCanvas(panel) && !timingCard.hidden) drawStepTimingChart(panel);
     };
     chart.addEventListener("mousemove", e => {
         const span = Math.max(panel.totalSteps || 0, panel.times.length);
@@ -1362,10 +1375,12 @@ function attachStatusDisplay(node) {
     });
     const observer = typeof ResizeObserver === "function" ? new ResizeObserver(resizeChart) : null;
     observer?.observe(timingCard);
+    window.addEventListener("resize", resizeChart);
     const previousRemoved = node.onRemoved;
     node.onRemoved = function () {
         stopStatusTimer(panel);
         observer?.disconnect();
+        window.removeEventListener("resize", resizeChart);
         return previousRemoved?.apply(this, arguments);
     };
     copyBtn.addEventListener("click", async () => {
@@ -1389,21 +1404,6 @@ function attachStatusDisplay(node) {
 function renderStatusPlan(panel, plan, engine, gpu) {
     if (!plan) return;
     if (engine) panel.engineVal.textContent = `v${engine}${gpu ? ` · ${gpu}` : ""}`;
-    const lines = [
-        `VRAM  ${gb(plan.gpu_mib)} / ${gb(plan.vram_cap_mib)} GiB cap (${gb(plan.available_vram_mib)} GiB free)`,
-        `RAM   ${gb(plan.ram_mib)} / ${gb(plan.host_cap_mib)} GiB avail after reserve`,
-    ];
-    if (plan.stages_mib) {
-        const stages = Object.entries(plan.stages_mib).map(([name, size]) => `${name} ${gb(size)}`);
-        lines.push(`Peak group RAM (GiB) · ${stages.join(" / ")}`);
-    }
-    if (plan.gpu_stages_mib) {
-        const stages = Object.entries(plan.gpu_stages_mib).map(([name, size]) => `${name} ${gb(size)}`);
-        lines.push(`VRAM stages (GiB)    · ${stages.join(" / ")}`);
-    }
-    if (plan.disk_mib != null) lines.push(`Disk estimate        · ${gb(plan.disk_mib)} GiB`);
-    panel.resources.textContent = lines.join("\n");
-    panel.resources.hidden = false;
     const list = plan.windows ?? [];
     panel.windowSummary.textContent = `${list.length} window(s) · ${plan.blend} blend · ${plan.groups ?? 1} group(s) · ${plan.output ?? "images"}`;
     panel.windowRows.replaceChildren();
@@ -1460,8 +1460,6 @@ function renderStatusSummary(panel, summary) {
     const stats = stepStats(panel.times, panel.totalSteps);
     if (panel.totalSteps > 0 || stats.measured.length > 0) {
         panel.timingCard.hidden = false;
-        const w = Math.round(panel.chart.getBoundingClientRect().width || panel.timingCard.clientWidth || 380);
-        if (w >= 160) panel.chart.width = w;
         drawStepTimingChart(panel);
     } else {
         panel.timingCard.hidden = true;
@@ -1476,23 +1474,10 @@ function renderStatusSummary(panel, summary) {
         panel.msg.className = "tela-tool-msg";
         panel.msg.textContent = `Completed ${summary.plan.input_frames} frames across ${summary.plan.groups ?? 1} group(s)${resumed}.`;
     } else {
-        panel.resources.textContent = "";
-        panel.resources.hidden = true;
         panel.windows.hidden = true;
         panel.msg.className = "tela-tool-msg";
         const detail = [frames ? `${frames} frames` : "", summary.audio_rate ? `${summary.audio_rate} Hz audio` : ""].filter(Boolean).join(" · ");
         panel.msg.textContent = `Completed ${summary.mode || "render"}${detail ? ` (${detail})` : ""}.`;
-    }
-    const appendResource = line => {
-        panel.resources.textContent = panel.resources.textContent ? `${panel.resources.textContent}\n${line}` : line;
-        panel.resources.hidden = false;
-    };
-    if (summary.min_free_mib?.ram != null) {
-        const free = summary.min_free_mib;
-        appendResource(`Min free observed    · RAM ${gb(free.ram)} / VRAM ${gb(free.vram)} GiB`);
-    }
-    if (summary.latent_archive) {
-        appendResource(`Latent archive       · output/${summary.latent_archive}`);
     }
     panel.warnings.replaceChildren();
     for (const warning of summary.warnings ?? []) {
@@ -1515,8 +1500,6 @@ function updateStatusPanels(event) {
                 panel.totalSteps = Number(event.steps) || 0;
                 panel.hoverIndex = -1;
                 panel.warnings.replaceChildren();
-                panel.resources.hidden = true;
-                panel.resources.textContent = "";
                 panel.windows.hidden = true;
                 panel.modeBadge.hidden = true;
                 panel.modelVal.textContent = event.checkpoint || "—";
@@ -1694,22 +1677,11 @@ function attachPreview(node) {
     liveBtn.className = "tela-preview-live is-live";
     liveBtn.title = "Follow latest sampling step";
 
-    const timing = make("section", previewBox);
-    timing.className = "tela-timing";
-    const timingHead = make("div", timing);
-    timingHead.className = "tela-timing-head";
-    make("strong", timingHead, "Step times");
-    const average = make("p", timingHead, "Avg: —");
-    const chart = make("canvas", timing);
-    chart.width = 480;
-    chart.height = 64;
-    chart.setAttribute("aria-label", "Interactive step duration chart");
-
     const viewer = {
-        node, status, decoderBadge, image, nextImage, placeholder, average, chart, scrub,
+        node, status, decoderBadge, image, nextImage, placeholder, scrub,
         prevBtn, playBtn, nextBtn, frameCounter, stepSlider, liveBtn,
-        times: [], snapshots: [], selectedSnapshot: -1, selectedStep: null,
-        hoverIndex: -1, live: true, paused: false, lastData: null, frameIndex: 0, playbackRevision: 0,
+        snapshots: [], selectedSnapshot: -1,
+        live: true, paused: false, lastData: null, frameIndex: 0, playbackRevision: 0,
     };
 
     viewer.setMeta = (decoder, label) => {
@@ -1741,14 +1713,12 @@ function attachPreview(node) {
         viewer.selectedSnapshot = clamped;
         viewer.live = isLive;
         const snap = viewer.snapshots[clamped];
-        viewer.selectedStep = Number.isFinite(snap?.completed) ? snap.completed - 1 : null;
         const windowLabel = snap.joint ? " · Joint" : snap.window ? ` · Window ${snap.window}/${snap.windows}` : "";
         const stepLabel = snap.step && snap.steps ? `Step ${snap.step}/${snap.steps}${windowLabel}`
             : `Preview ${clamped + 1}/${viewer.snapshots.length}`;
         viewer.setMeta(snap?.decoder, stepLabel);
         playPreview(node, viewer, snap, keepTime ? null : 0);
         viewer.syncControls();
-        showTiming(viewer);
     };
 
     const togglePause = () => {
@@ -1775,43 +1745,8 @@ function attachPreview(node) {
         viewer.showSnapshot(Number(stepSlider.value), false);
     });
 
-    const chartStepAt = event => {
-        const span = Math.max(viewer.totalSteps || 0, viewer.times.length);
-        return span ? chartStepIndexAt(chart, event.clientX, span) : -1;
-    };
-
-    chart.addEventListener("mousemove", event => {
-        const idx = chartStepAt(event);
-        if (idx !== viewer.hoverIndex) {
-            viewer.hoverIndex = idx;
-            showTiming(viewer);
-        }
-    });
-    chart.addEventListener("mouseleave", () => {
-        if (viewer.hoverIndex !== -1) {
-            viewer.hoverIndex = -1;
-            showTiming(viewer);
-        }
-    });
-    chart.addEventListener("click", event => {
-        const idx = chartStepAt(event);
-        if (idx === -1 || !viewer.snapshots.length) return;
-        const targetCompleted = idx + 1;
-        let best = 0;
-        let bestDist = Infinity;
-        viewer.snapshots.forEach((snap, sIdx) => {
-            const dist = Math.abs((snap.completed ?? sIdx + 1) - targetCompleted);
-            if (dist < bestDist) {
-                bestDist = dist;
-                best = sIdx;
-            }
-        });
-        viewer.showSnapshot(best);
-    });
-
     viewers.set(node, viewer);
     viewer.syncControls();
-    showTiming(viewer);
     for (const name of ["fps", "loop"]) {
         const widget = node.widgets?.find(item => item.name === name);
         if (!widget) continue;
@@ -1842,11 +1777,6 @@ function attachPreview(node) {
         const previewHeight = Math.max(240, Math.floor(nodeHeight - otherHeight - 68));
         previewBox.style.width = `${contentWidth}px`;
         previewBox.style.height = `${previewHeight}px`;
-        const cw = Math.max(64, Math.floor(chart.clientWidth || contentWidth - 16));
-        if (chart.width !== cw) {
-            chart.width = cw;
-            showTiming(viewer);
-        }
     };
 
     const previousResize = node.onResize;
@@ -1859,7 +1789,6 @@ function attachPreview(node) {
         updatePreviewSize(node.size);
     };
     const observer = typeof ResizeObserver === "function" ? new ResizeObserver(syncLayout) : null;
-    observer?.observe(chart);
     observer?.observe(previewBox);
     const previousRemoved = node.onRemoved;
     node.onRemoved = function () {
@@ -1872,17 +1801,6 @@ function attachPreview(node) {
     node.setSize?.(initialSize);
     updatePreviewSize(initialSize);
     requestAnimationFrame(syncLayout);
-}
-
-function showTiming(viewer, event) {
-    if (event) {
-        const seconds = Number.isFinite(event.ms) && event.ms > 0 ? event.ms / 1000 : null;
-        const slot = Number.isInteger(event.completed) && event.completed > 0 ? event.completed - 1 : viewer.times.length;
-        while (viewer.times.length < slot) viewer.times.push(null);
-        viewer.times[slot] = seconds;
-        if (Number(event.total) > 0) viewer.totalSteps = Math.max(viewer.totalSteps || 0, Number(event.total));
-    }
-    drawStepTimingChart(viewer);
 }
 
 function previewFrames(data) {
@@ -1939,73 +1857,61 @@ function playPreview(node, viewer, data, startIndex = null) {
 }
 
 function updateViewers(event) {
-    for (const node of app.graph?._nodes ?? []) {
-        const viewer = viewers.get(node);
-        if (!viewer || String(resolveInputNode(node, 0)?.id) !== String(event.node)) continue;
-        if (event.phase === "start") {
-            viewer.run = event.run;
-            clearTimeout(viewer.playback);
-            viewer.playbackRevision++;
-            viewer.playbackStart = null;
-            viewer.playbackEnded = false;
-            for (const img of [viewer.image, viewer.nextImage]) {
-                img.hidden = true;
-                img.removeAttribute("src");
-            }
-            viewer.scrub.hidden = true;
-            viewer.lastData = null;
-            viewer.frameIndex = 0;
-            viewer.placeholder.hidden = false;
-            viewer.placeholder.textContent = "Sampling started · Waiting for first step...";
-            viewer.decoderBadge.hidden = true;
-            viewer.setMeta(null, "Starting…");
-            viewer.frameCounter.textContent = "—";
-            viewer.times = [];
-            viewer.totalSteps = Number(event.steps) || 0;
-            viewer.snapshots = [];
-            viewer.selectedSnapshot = -1;
-            viewer.selectedStep = null;
-            viewer.hoverIndex = -1;
-            viewer.live = true;
-            viewer.paused = false;
-            viewer.syncControls();
-            showTiming(viewer);
-        } else if (viewer.run === event.run && event.phase === "plan") {
-            const planned = Number(event.total_steps) || Number(event.step_count) || 0;
-            if (planned > 0) {
-                viewer.totalSteps = planned;
-                showTiming(viewer);
-            }
-        } else if (viewer.run === event.run && event.phase === "preview") {
-            while (viewer.snapshots.length && viewer.snapshots[0].completed < event.history_start) {
-                viewer.snapshots.shift();
-                viewer.selectedSnapshot--;
-            }
-            viewer.snapshots.push(event);
-            if (viewer.live) {
-                viewer.showSnapshot(viewer.snapshots.length - 1, true);
-            } else if (viewer.selectedSnapshot < 0) {
-                viewer.showSnapshot(0, true);
-            } else {
+    const eventNode = findGraphNode(event.node);
+    for (const graph of allGraphs()) {
+        for (const node of graph._nodes ?? []) {
+            const viewer = viewers.get(node);
+            const sourceNode = viewer ? resolveInputNode(node, 0) : null;
+            if (!viewer || !sourceNode) continue;
+            if (eventNode ? sourceNode !== eventNode : String(sourceNode.id) !== String(event.node)) continue;
+            if (event.phase === "start") {
+                viewer.run = event.run;
+                clearTimeout(viewer.playback);
+                viewer.playbackRevision++;
+                viewer.playbackStart = null;
+                viewer.playbackEnded = false;
+                for (const img of [viewer.image, viewer.nextImage]) {
+                    img.hidden = true;
+                    img.removeAttribute("src");
+                }
+                viewer.scrub.hidden = true;
+                viewer.lastData = null;
+                viewer.frameIndex = 0;
+                viewer.placeholder.hidden = false;
+                viewer.placeholder.textContent = "Sampling started · Waiting for first step...";
+                viewer.decoderBadge.hidden = true;
+                viewer.setMeta(null, "Starting…");
+                viewer.frameCounter.textContent = "—";
+                viewer.snapshots = [];
+                viewer.selectedSnapshot = -1;
+                viewer.live = true;
+                viewer.paused = false;
                 viewer.syncControls();
+                continue;
             }
-        } else if (viewer.run === event.run && event.phase === "step") {
-            if (viewer.live && !viewer.snapshots.length) showStepStatus(viewer, event);
-            showTiming(viewer, event);
-        } else if (viewer.run === event.run && event.phase === "step_timings") {
-            const offset = Number(event.offset) || 0;
-            const list = Array.isArray(event.step_ms) ? event.step_ms : [];
-            for (let i = 0; i < list.length; i++) {
-                const ms = list[i];
-                const idx = offset + i;
-                while (viewer.times.length <= idx) viewer.times.push(null);
-                viewer.times[idx] = Number.isFinite(ms) && ms > 0 ? ms / 1000 : null;
+            if (viewer.run == null && event.run != null) viewer.run = event.run;
+            if (viewer.run != null && event.run != null && viewer.run !== event.run) continue;
+            if (event.phase === "preview") {
+                if (event.history_start != null) {
+                    while (viewer.snapshots.length && viewer.snapshots[0].completed < event.history_start) {
+                        viewer.snapshots.shift();
+                        viewer.selectedSnapshot = Math.max(-1, viewer.selectedSnapshot - 1);
+                    }
+                }
+                viewer.snapshots.push(event);
+                if (viewer.live) {
+                    viewer.showSnapshot(viewer.snapshots.length - 1, true);
+                } else if (viewer.selectedSnapshot < 0) {
+                    viewer.showSnapshot(0, true);
+                } else {
+                    viewer.syncControls();
+                }
+            } else if (event.phase === "step") {
+                if (viewer.live && !viewer.snapshots.length) showStepStatus(viewer, event);
+            } else if (["error", "cancelled", "preview_error"].includes(event.phase)) {
+                viewer.setMeta(null, event.message || "Sampling cancelled");
+                if (!viewer.snapshots.length && event.message) viewer.placeholder.textContent = event.message;
             }
-            if (Number(event.total_steps) > 0) viewer.totalSteps = Math.max(viewer.totalSteps || 0, Number(event.total_steps));
-            showTiming(viewer);
-        } else if (viewer.run === event.run && ["error", "cancelled", "preview_error"].includes(event.phase)) {
-            viewer.setMeta(null, event.message || "Sampling cancelled");
-            if (!viewer.snapshots.length && event.message) viewer.placeholder.textContent = event.message;
         }
     }
 }
@@ -3556,12 +3462,9 @@ app.registerExtension({
                 const viewer = viewers.get(this);
                 const preview = message?.tela_preview?.[0];
                 if (viewer && preview) {
-                    viewer.times = [];
-                    viewer.totalSteps = Array.isArray(preview.steps) ? preview.steps.length : 0;
                     const snapshots = Array.isArray(preview.history) && preview.history.length
                         ? preview.history
                         : (preview.frames?.length || preview.image ? [preview] : []);
-                    for (const step of preview.steps ?? []) showTiming(viewer, step);
                     const selected = preview.run === viewer.run
                         ? snapshots.findIndex(snap => snap.completed != null && snap.completed === viewer.lastData?.completed)
                         : -1;
@@ -3576,7 +3479,6 @@ app.registerExtension({
                         viewer.playbackRevision++;
                         viewer.lastData = null;
                         viewer.selectedSnapshot = -1;
-                        viewer.selectedStep = null;
                         viewer.image.hidden = true;
                         viewer.scrub.hidden = true;
                         viewer.decoderBadge.hidden = true;
@@ -3587,7 +3489,6 @@ app.registerExtension({
                     }
                     if (preview.error) viewer.setMeta(null, preview.error);
                     else if (!snapshots.length) viewer.setMeta(null, "No preview frames");
-                    showTiming(viewer);
                 }
                 return result;
             };

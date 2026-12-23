@@ -106,10 +106,12 @@ def encode_extend_clip(path, frames, audio=None):
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(FPS), "-i", "pipe:0",
             *audio_args, "-c:v", "png", str(path),
         ]
+        if not frames.flags.c_contiguous:
+            frames = np.ascontiguousarray(frames)
         with subprocess.Popen(args, stdin=subprocess.PIPE) as proc:
             with proc.stdin:
-                for start in range(0, len(frames), 8):
-                    proc.stdin.write(memoryview(frames[start:start + 8]).cast("B"))
+                for start in range(0, len(frames), 16):
+                    proc.stdin.write(memoryview(frames[start:start + 16]).cast("B"))
             if proc.wait():
                 raise RuntimeError("FFmpeg failed while writing the extend continuation clip.")
     finally:
@@ -126,19 +128,22 @@ def encode_chunks(path, chunks, width, height, fps, audio_source=None, audio_cod
         audio += ["-i", str(audio_source), "-map", "0:v", "-map", "1:a:0", "-c:a"]
         audio += ["copy"] if audio_codec == "aac" and not trim else ["aac", "-b:a", "192k"]
     timescale = fps.numerator * max(1, 24000 // fps.numerator)
+    threads = str(min(8, max(2, os.cpu_count() or 4)))
     args = [media_tool("ffmpeg"), "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
             "-s", f"{width}x{height}", "-r", str(fps), "-i", "pipe:0", *audio, "-c:v", "libx264",
             "-vf", "scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709",
             "-color_range", "tv",
             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-            "-pix_fmt", "yuv420p", "-threads", "2", "-bf", "0", "-preset", "veryfast", "-crf", "17",
+            "-pix_fmt", "yuv420p", "-threads", threads, "-bf", "0", "-preset", "veryfast", "-crf", "17",
             "-maxrate", maxrate, "-bufsize", maxrate, "-video_track_timescale", str(timescale), str(path)]
     # stderr goes to the worker log, never an unread pipe.
     with subprocess.Popen(args, stdin=subprocess.PIPE) as proc:
         with proc.stdin:
             for frames in chunks:
-                for start in range(0, len(frames), 8):
-                    proc.stdin.write(memoryview(frames[start:start + 8]).cast("B"))
+                if not frames.flags.c_contiguous:
+                    frames = np.ascontiguousarray(frames)
+                for start in range(0, len(frames), 16):
+                    proc.stdin.write(memoryview(frames[start:start + 16]).cast("B"))
         if proc.wait():
             raise RuntimeError("FFmpeg H.264 encoding failed. Check encoder and free disk space.")
 

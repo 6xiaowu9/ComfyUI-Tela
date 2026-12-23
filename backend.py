@@ -726,6 +726,14 @@ def run_group(workdir, engine, settings, plan, report, *, retry, reserve, **prev
     return dict(result, retried=kind)
 
 
+def _encode_preview_file(previewer, path):
+    try:
+        samples = np.load(path, allow_pickle=False)
+        return previewer.encode(samples)
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def run_worker(directory, runtime, job, plan, report, preview_max_resolution=1024, preview_jpeg_quality=80):
     config = directory / "job.json"
     config.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
@@ -792,6 +800,8 @@ def run_worker(directory, runtime, job, plan, report, preview_max_resolution=102
                         except Exception as error:
                             report({"phase": "preview_error", "message": str(error)})
                             preview_enabled = False
+                            if pending_preview is not None:
+                                pending_preview[1].unlink(missing_ok=True)
                             pending_preview = None
                             (directory / "preview.disabled").touch()
                         preview_future = None
@@ -826,20 +836,15 @@ def run_worker(directory, runtime, job, plan, report, preview_max_resolution=102
                             if not preview_enabled:
                                 preview_file.unlink(missing_ok=True)
                                 continue
-                            try:
-                                samples = np.load(preview_file, allow_pickle=False)
-                            except (OSError, ValueError, EOFError) as error:
-                                report({"phase": "preview_error", "message": str(error)})
-                            else:
-                                meta = {key: event[key] for key in
-                                        ("step", "steps", "completed", "window", "windows", "joint") if key in event}
-                                pending_preview = (meta, samples)
-                            finally:
-                                preview_file.unlink(missing_ok=True)
+                            if pending_preview is not None:
+                                pending_preview[1].unlink(missing_ok=True)
+                            meta = {key: event[key] for key in
+                                    ("step", "steps", "completed", "window", "windows", "joint") if key in event}
+                            pending_preview = (meta, preview_file)
                     if pending_preview and preview_enabled and preview_future is None:
-                        preview_meta, pending_samples = pending_preview
+                        preview_meta, pending_file = pending_preview
                         pending_preview = None
-                        preview_future = preview_pool.submit(previewer.encode, pending_samples)
+                        preview_future = preview_pool.submit(_encode_preview_file, previewer, pending_file)
                     if exited and (preview_future is None and pending_preview is None or process.returncode):
                         break
                     time.sleep(0.075)
@@ -857,6 +862,9 @@ def run_worker(directory, runtime, job, plan, report, preview_max_resolution=102
         if not job.get("relayvsr") and not job.get("dub") and plan is not None:
             _verify_windows(log_path, plan, require_report=len(plan.windows) > 1)
     finally:
+        if pending_preview is not None:
+            pending_preview[1].unlink(missing_ok=True)
+            pending_preview = None
         if preview_pool:
             preview_pool.shutdown(wait=False, cancel_futures=True)
     if not done["timings_match"]:
@@ -884,9 +892,27 @@ def _verify_windows(log_path, plan, *, require_report=False):
         raise RuntimeError("Tela did not report the planned multi-window layout.")
 
 
+def _try_unlink(path):
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def outputs(directory, result, frames, fixed_audio, *, audio_mode="generate"):
-    latent = {"samples": torch.from_numpy(np.load(directory / "latent.npy", allow_pickle=False)).unsqueeze(0)}
-    pictures = torch.from_numpy(np.load(directory / "frames.npy", mmap_mode="c", allow_pickle=False)).float().div_(255)
+    latent_path = directory / "latent.npy"
+    latent = {"samples": torch.from_numpy(np.load(latent_path, allow_pickle=False)).unsqueeze(0)}
+    _try_unlink(latent_path)
+    frames_path = directory / "frames.npy"
+    src = np.load(frames_path, mmap_mode="r", allow_pickle=False)
+    pictures = torch.empty(src.shape, dtype=torch.float32)
+    for start in range(0, src.shape[0], 16):
+        end = min(src.shape[0], start + 16)
+        pictures[start:end].copy_(torch.from_numpy(np.array(src[start:end], copy=True))).div_(255.0)
+    if getattr(src, "_mmap", None) is not None:
+        src._mmap.close()
+    del src
+    _try_unlink(frames_path)
     audio_path = directory / "audio.npy"
     if fixed_audio:
         waveform, rate = fixed_audio
@@ -894,9 +920,13 @@ def outputs(directory, result, frames, fixed_audio, *, audio_mode="generate"):
         waveform = waveform[..., :samples].detach().to(device="cpu", dtype=torch.float32)
         waveform = torch.nn.functional.pad(waveform, (0, max(0, samples - waveform.shape[-1])))
     elif audio_mode == "none":
+        _try_unlink(audio_path)
         return latent, None, pictures
     elif audio_path.exists():
-        waveform = torch.from_numpy(np.load(audio_path, allow_pickle=False)).transpose(0, 1).unsqueeze(0).contiguous()
+        audio_arr = np.load(audio_path, allow_pickle=False)
+        waveform = torch.from_numpy(audio_arr).transpose(0, 1).unsqueeze(0).contiguous()
+        del audio_arr
+        _try_unlink(audio_path)
         rate = result["audio_rate"]
     else:
         rate = result["audio_rate"]
@@ -909,10 +939,14 @@ def file_outputs(directory, target, audio_info, *, return_audio, return_latent):
 
     latent = None
     if return_latent:
-        latent = {"samples": torch.from_numpy(np.load(directory / "latent.npy", allow_pickle=False)).unsqueeze(0)}
+        latent_path = directory / "latent.npy"
+        latent = {"samples": torch.from_numpy(np.load(latent_path, allow_pickle=False)).unsqueeze(0)}
+        _try_unlink(latent_path)
     audio = None
     if return_audio and audio_info:
         pcm, rate, channels = audio_info
         samples = np.fromfile(pcm, dtype="<f4").reshape(-1, channels)
-        audio = {"waveform": torch.from_numpy(samples.T).unsqueeze(0), "sample_rate": rate}
+        audio = {"waveform": torch.from_numpy(samples.T).unsqueeze(0).contiguous(), "sample_rate": rate}
+        del samples
+        _try_unlink(pcm)
     return (latent, audio, None), InputImpl.VideoFromFile(str(target))

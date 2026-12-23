@@ -204,12 +204,18 @@ def _inputs(job, np):
     return inputs, keep
 
 
-def _capture_preview(api, engine, directory, seq, job, np):
+def _capture_preview(api, engine, directory, seq, job, np, ev=None):
     # Engine-owned RGB24 expires at the next step. Finish the copy inside STEP_X0.
     rgb, count, width, height = RGB(), c.c_int(), c.c_int(), c.c_int()
     if api.get_preview_frames(engine, c.byref(rgb), c.byref(count), c.byref(width), c.byref(height), None):
         raise RuntimeError(_native_error(api, engine))
     if not rgb or not count.value:
+        if ev is not None and ev.decoded_rgb and ev.decoded_w > 0 and ev.decoded_h > 0:
+            w, h = ev.decoded_w, ev.decoded_h
+            if 0 < w <= job["width"] and 0 < h <= job["height"]:
+                frames = np.ctypeslib.as_array(ev.decoded_rgb, shape=(1, h, w, 3))
+                np.save(directory / f"preview-{seq}.npy", frames, allow_pickle=False)
+                return True
         return False
     n, w, h = count.value, width.value, height.value
     if not (0 < n <= job["frames"] and 0 < w <= job["width"] and 0 < h <= job["height"]):
@@ -447,7 +453,7 @@ def render(directory, job, api):
                         step["estimated"] = True
                     try:
                         if preview_frames and engine and not (directory / "preview.disabled").exists():
-                            step["preview"] = _capture_preview(api, engine, directory, len(times), job, np)
+                            step["preview"] = _capture_preview(api, engine, directory, len(times), job, np, ev)
                             captured |= step["preview"]
                     except (OSError, RuntimeError, ValueError, MemoryError, OverflowError) as error:
                         preview_frames = 0
@@ -486,6 +492,8 @@ def render(directory, job, api):
             sample_clock = time.monotonic()
             if api.render(engine, c.byref(inputs), c.byref(result)):
                 raise RuntimeError(_native_error(api, engine))
+            inputs = None
+            keep_alive = None
             if callback_error:
                 raise RuntimeError(f"Tela callback transport failed: {callback_error}")
             if preview_frames and not captured:
