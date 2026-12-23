@@ -402,8 +402,8 @@ def render(directory, job, api):
         options[preview_index] = "preview=off"
     elif api.get_preview_frames is not None:
         # Ask Tela to limit temporal upsampling before transferring RGB to the host.
-        fps = min(24, max(1, 24 * preview_frames / job["frames"]))
-        options[preview_index] += f":fps={fps:g}"
+        fps = min(24, max(1, round(24 * preview_frames / job["frames"])))
+        options[preview_index] += f":fps={fps}"
 
     def open_engine():
         args = (c.c_char_p * len(options))(*(
@@ -455,6 +455,15 @@ def render(directory, job, api):
                         if preview_frames and engine and not (directory / "preview.disabled").exists():
                             step["preview"] = _capture_preview(api, engine, directory, len(times), job, np, ev)
                             captured |= step["preview"]
+                            if not step["preview"] and len(times) == 1:
+                                opt_str = options[preview_index] if preview_index is not None else "none"
+                                msg = (
+                                    f"No preview frames on step 1 "
+                                    f"(decoded={ev.decoded_w}x{ev.decoded_h}, denoised={bool(ev.denoised)}, "
+                                    f"opt={opt_str})"
+                                )
+                                print(f"[comfyui-tela] {msg}", file=sys.stderr, flush=True)
+                                emit({"phase": "preview_error", "message": msg})
                     except (OSError, RuntimeError, ValueError, MemoryError, OverflowError) as error:
                         preview_frames = 0
                         emit({"phase": "preview_error", "message": str(error)})

@@ -338,16 +338,18 @@ def _resolve_preview_source(nodes, link):
     return None, None
 
 
-def _preview_settings(dynprompt, unique_id):
+def _preview_settings(dynprompt, unique_id, display_id=None):
     settings = dict(_preview_config(), preview_frames=0)
-    target = str(unique_id)
+    targets = {str(unique_id)}
+    if display_id is not None:
+        targets.add(str(display_id))
     nodes = _prompt_node_map(dynprompt)
     for node_data in nodes.values():
         if node_data.get("class_type") != PREVIEW_ID:
             continue
         inputs = node_data.get("inputs") or {}
         src_id, slot = _resolve_preview_source(nodes, inputs.get("preview"))
-        if src_id == target and slot == "3":
+        if src_id in targets and slot == "3":
             return _preview_config(**inputs)
     return settings
 
@@ -1084,7 +1086,7 @@ class TelaH3Sampler(io.ComfyNode):
         preview_history = []
         warnings = []
         preview_error = None
-        preview_cfg = _preview_settings(cls.hidden.dynprompt if cls.hidden else None, unique_id)
+        preview_cfg = _preview_settings(cls.hidden.dynprompt if cls.hidden else None, unique_id, node_id)
 
         def report(event):
             nonlocal preview_error
@@ -1438,6 +1440,10 @@ class TelaH3Sampler(io.ComfyNode):
                         preview_model = backend.taeh3_path(preview_cfg["taeh3_model"])
                     except (ValueError, OSError) as error:
                         report({"phase": "preview_error", "message": str(error)})
+            backend.LOGGER.info(
+                "Tela live preview resolved: node=%s display=%s frames=%s model=%s",
+                unique_id, node_id, preview_cfg["preview_frames"], preview_model,
+            )
             if preview_model:
                 # Allow for native RGB and the current and pending JPEG encoder inputs.
                 snapshot_bytes = width * height * 3 * min(frames, preview_cfg["preview_frames"])

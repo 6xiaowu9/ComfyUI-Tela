@@ -830,6 +830,15 @@ def run_worker(directory, runtime, job, plan, report, preview_max_resolution=102
                         elif phase == "done":
                             done = event
                             continue
+                        elif phase == "preview_error":
+                            LOGGER.warning("Tela preview issue: %s", event.get("message", ""))
+                            try:
+                                for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                                    low = line.lower()
+                                    if "preview" in low or "taeh3" in low:
+                                        LOGGER.warning("Tela engine log: %s", line.strip())
+                            except OSError:
+                                pass
                         report(event)
                         if captured:
                             preview_file = directory / f"preview-{event['completed']}.npy"
