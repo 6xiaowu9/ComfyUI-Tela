@@ -358,7 +358,7 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "one native window"):
             options(plan, "on")
 
-    def test_spectral_worker_arguments_and_legacy_fallback(self):
+    def test_controlnet_and_spectral_worker_arguments_and_legacy_fallback(self):
         n = self.node
         engine = types.SimpleNamespace(version="0.5.26", root=ROOT, library="libtela")
         resources = dict(version=engine.version, vram_mib=24000, ram_mib=64000, has_image_tools=True)
@@ -382,6 +382,15 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
               patch.object(n.runtime, "ensure", return_value=(engine, resources)),
               patch.object(n.backend, "run_worker", return_value={"phase": "done"}) as worker,
               patch.object(n.backend, "outputs", return_value=(None, None, None))):
+            control = dict(path="union.safetensors", media=object(), strength=0.8, start=0, end=0.75)
+            with patch.object(n.backend, "write_control_media", return_value="pose.mkv"):
+                render(controlnet=control)
+            job = worker.call_args.args[2]
+            self.assertEqual(job["frames"], 90)
+            self.assertIn("controlnet=union.safetensors:0.8:0:0.75", job["options"])
+            self.assertIn("control=pose.mkv", job["options"])
+            self.assertFalse(any(opt.startswith("window-") for opt in job["options"]))
+
             self.assertEqual(render(config)["spectral"], "on:0.01:0")
             job = worker.call_args.args[2]
             self.assertEqual(job["frames"], 90)

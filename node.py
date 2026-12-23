@@ -1530,7 +1530,8 @@ class TelaH3Sampler(io.ComfyNode):
                 plan = sampling.plan_windows(work, len(parts), available, policy=window_policy,
                                              exact_count=exact_count, **budgets)
                 groups = [sampling.RenderGroup(0, 0, 0, plan)]
-            window_options = sampling.render_window_options(plan, spectral_wire)
+            # ControlNet rejects explicit window options even for a single window.
+            window_options = [] if controlnet is not None else sampling.render_window_options(plan, spectral_wire)
             effective_step_cache = step_cache
             if step_cache == "liteca":
                 liteca_reasons = sampling.liteca_bypass_reasons(
