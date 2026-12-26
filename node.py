@@ -395,7 +395,7 @@ class TelaPreview(io.ComfyNode):
                 max_resolution=1024, jpeg_quality=80, loop=True):
         config = _preview_config(taeh3_model, preview_frames, max_resolution, jpeg_quality)
         ui = {key: value for key, value in preview.items() if key != "config"}
-        if not ui.get("error") and (not ui.get("history") or preview.get("config") != config):
+        if not ui.get("error") and (preview.get("config") != config or (not ui.get("history") and not ui.get("warning"))):
             ui["error"] = "Run the sampler again to capture native TAEH3 previews with these settings."
         return io.NodeOutput(ui={"tela_preview": [{**ui, "fps": fps, "loop": loop}]})
 
@@ -1097,20 +1097,29 @@ class TelaH3Sampler(io.ComfyNode):
         execution = uuid4().hex
         history = []
         preview_history = []
+        preview_base_windows = {}
         warnings = []
         preview_error = None
+        preview_warning = None
         preview_cfg = _preview_settings(cls.hidden.dynprompt if cls.hidden else None, unique_id, node_id)
 
         def report(event):
-            nonlocal preview_error
+            nonlocal preview_error, preview_warning
             if event["phase"] == "preview":
                 preview_error = None
+                preview_warning = None
                 preview_history.append({key: value for key, value in event.items() if key != "phase"})
                 if len(preview_history) > PREVIEW_HISTORY_LIMIT:
-                    preview_history.pop(0)
+                    dropped = preview_history.pop(0)
+                    if dropped.get("window") and not dropped.get("joint"):
+                        preview_base_windows[str(dropped["window"])] = dropped
                 event = {**event, "history_start": preview_history[0]["completed"]}
             if event["phase"] == "preview_error":
                 preview_error = event["message"]
+            if event["phase"] == "preview_warning":
+                preview_warning = event["message"]
+                if preview_warning and preview_warning not in warnings:
+                    warnings.append(preview_warning)
             if event["phase"] == "warning":
                 if event.get("code") in ("low_step_no_lora", "lora_skipped", "liteca_disabled") and event["message"] in warnings:
                     return
@@ -1750,6 +1759,7 @@ class TelaH3Sampler(io.ComfyNode):
                     "seed": seed, "sampler": sampler, "prompt": sampling.render_prompt(parts), "pictures": refs, "guides": guide_files,
                     "cfg": cfg, "negative_prompt": negative_prompt if cfg > 1 else "",
                     "audio_refs": audio_files, "preview_frames": preview_cfg["preview_frames"] if preview_model else 0,
+                    "preview_window_frames": plan.window_frames,
                 }
                 preview_options = dict(preview_max_resolution=preview_cfg["max_resolution"],
                                        preview_jpeg_quality=preview_cfg["jpeg_quality"])
@@ -1773,7 +1783,7 @@ class TelaH3Sampler(io.ComfyNode):
                                  *(p for p, *_ in active_loras), *(p for p, *_ in active_dials)]
                         # Free VRAM and preview clients vary between retries. Only
                         # render inputs and the actual group grid identify a job.
-                        identity = {k: v for k, v in job.items() if k not in ("options", "preview_frames")}
+                        identity = {k: v for k, v in job.items() if k not in ("options", "preview_frames", "preview_window_frames")}
                         identity["options"] = ["preview=off" if opt.startswith("preview=") else opt
                                                for opt in options if not opt.startswith(("vram-budget=", "ram-budget="))]
                         signature = {
@@ -1818,6 +1828,7 @@ class TelaH3Sampler(io.ComfyNode):
                             settings.update(pictures=images, guides=clips, audio_refs=sounds, options=opts + extra)
                             prompts = local.prompts
                         settings["prompt"] = sampling.render_prompt(prompts)
+                        settings["preview_window_frames"] = group.plan.window_frames
 
                         def progress(event):
                             # Worker preview filenames use the original local step number.
@@ -1826,6 +1837,10 @@ class TelaH3Sampler(io.ComfyNode):
                                 event["completed"] += step_base
                             if event.get("window"):
                                 event["window"] += group.offset
+                                event["windows"] = len(plan_view["windows"])
+                            elif (len(plan_view["windows"]) > 1 and not event.get("joint")
+                                  and event.get("phase") in ("step", "preview")):
+                                event["window"] = group.offset + 1
                                 event["windows"] = len(plan_view["windows"])
                             report(event)
 
@@ -1867,7 +1882,8 @@ class TelaH3Sampler(io.ComfyNode):
                        "warnings": warnings}
             report({key: value for key, value in summary.items() if key not in ("steps", "plan", "warnings")})
             preview = {"mode": mode, "run": execution, "steps": history, "history": preview_history,
-                       "config": preview_cfg, "error": preview_error}
+                       "base_windows": preview_base_windows, "plan_windows": plan_view["windows"],
+                       "config": preview_cfg, "error": preview_error, "warning": preview_warning}
             return io.NodeOutput(*outputs, preview, video, summary, ui={"tela": [summary]})
         except model_management.InterruptProcessingException:
             report({"phase": "cancelled"})

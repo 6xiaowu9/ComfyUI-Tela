@@ -42,6 +42,10 @@ styles.textContent = `
 .tela-preview-stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; margin: 0; user-select: none; }
 .tela-preview-stage img[hidden] { opacity: 0; display: block; }
 .tela-preview-empty { color: #a4acb6; font-size: 12px; pointer-events: none; padding: 8px; text-align: center; }
+.tela-preview-warn { flex: none; padding: 5px 8px; font-size: 11px; line-height: 1.35;
+  background: rgba(120, 74, 18, .35); border-bottom: 1px solid rgba(243, 181, 125, .45); color: #f6c997;
+  white-space: normal; overflow-wrap: anywhere; }
+.tela-preview-warn[hidden] { display: none; }
 .tela-preview-hud { display: flex; flex: none; justify-content: space-between; align-items: center; gap: 8px; min-height: 24px; padding: 0 6px; font-variant-numeric: tabular-nums; border-bottom: 1px solid rgba(255,255,255,.08); }
 .tela-preview-status { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tela-preview-decoder { flex: none; color: #9eb0c2; font-size: 11px; }
@@ -1646,6 +1650,10 @@ function attachPreview(node) {
     scrub.className = "tela-preview-scrub";
     scrub.setAttribute("aria-label", "Preview frame");
 
+    const warnBanner = make("div", previewBox, "");
+    warnBanner.className = "tela-preview-warn";
+    warnBanner.hidden = true;
+
     const hud = make("div", previewBox);
     hud.className = "tela-preview-hud";
     const status = make("span", hud, "Idle");
@@ -1682,10 +1690,17 @@ function attachPreview(node) {
     liveBtn.title = "Follow latest sampling step";
 
     const viewer = {
-        node, status, decoderBadge, image, nextImage, placeholder, scrub,
+        node, status, decoderBadge, warnBanner, image, nextImage, placeholder, scrub,
         prevBtn, playBtn, nextBtn, frameCounter, stepSlider, liveBtn,
-        snapshots: [], selectedSnapshot: -1,
+        snapshots: [], baseWindows: new Map(), planWindows: [], selectedSnapshot: -1,
         live: true, paused: false, lastData: null, frameIndex: 0, playbackRevision: 0,
+    };
+
+    viewer.setWarning = text => {
+        const message = typeof text === "string" ? text.trim() : "";
+        warnBanner.textContent = message;
+        warnBanner.title = message;
+        warnBanner.hidden = !message;
     };
 
     viewer.setMeta = (decoder, label) => {
@@ -1716,8 +1731,14 @@ function attachPreview(node) {
         const clamped = Math.max(0, Math.min(viewer.snapshots.length - 1, index));
         viewer.selectedSnapshot = clamped;
         viewer.live = isLive;
-        const snap = viewer.snapshots[clamped];
-        const windowLabel = snap.joint ? " · Joint" : snap.window ? ` · Window ${snap.window}/${snap.windows}` : "";
+        const snap = composePreviewSnapshot(viewer, clamped);
+        const windowLabel = snap.joint
+            ? " · Joint"
+            : snap.window && snap.totalWindows > 1
+                ? ` · Window ${snap.window}/${snap.totalWindows} (${snap.readyWindows}/${snap.totalWindows} ready)`
+                : snap.window
+                    ? ` · Window ${snap.window}/${snap.windows}`
+                    : "";
         const stepLabel = snap.step && snap.steps ? `Step ${snap.step}/${snap.steps}${windowLabel}`
             : `Preview ${clamped + 1}/${viewer.snapshots.length}`;
         viewer.setMeta(snap?.decoder, stepLabel);
@@ -1811,6 +1832,58 @@ function previewFrames(data) {
     return data?.frames?.length ? data.frames : data?.image ? [data.image] : [];
 }
 
+function composePreviewSnapshot(viewer, index) {
+    const active = viewer.snapshots[index];
+    if (!active) return null;
+    if (active.joint || !active.window) {
+        const total = active.windows || viewer.planWindows?.length || 1;
+        return {
+            ...active,
+            frames: previewFrames(active),
+            readyWindows: active.joint ? total : 1,
+            totalWindows: total,
+        };
+    }
+    const byWindow = new Map();
+    if (viewer.baseWindows) {
+        for (const [win, snap] of viewer.baseWindows.entries()) {
+            if (snap?.completed == null || active.completed == null || snap.completed <= active.completed) {
+                byWindow.set(win, snap);
+            }
+        }
+    }
+    for (let i = 0; i <= index; i++) {
+        const snap = viewer.snapshots[i];
+        if (snap?.joint) byWindow.clear();
+        else if (snap?.window) byWindow.set(snap.window, snap);
+    }
+    const ordered = [...byWindow.keys()].sort((a, b) => a - b);
+    const stitched = [];
+    let prevWin = null;
+    for (const w of ordered) {
+        const wFrames = previewFrames(byWindow.get(w));
+        if (!wFrames.length) continue;
+        let start = 0;
+        if (stitched.length > 0 && prevWin !== null && w === prevWin + 1) {
+            const spec = viewer.planWindows?.[w - 1];
+            const span = spec ? (Number(spec.end) - Number(spec.start)) : 0;
+            const overlap = spec ? Number(spec.overlap) : 0;
+            if (span > 0 && overlap > 0 && wFrames.length > 1) {
+                start = Math.min(wFrames.length - 1, Math.max(0, Math.round(wFrames.length * (overlap / span))));
+            }
+        }
+        for (let j = start; j < wFrames.length; j++) stitched.push(wFrames[j]);
+        prevWin = w;
+    }
+    const total = active.windows || viewer.planWindows?.length || ordered.length;
+    return {
+        ...active,
+        frames: stitched.length ? stitched : previewFrames(active),
+        readyWindows: ordered.length,
+        totalWindows: total,
+    };
+}
+
 function playPreview(node, viewer, data, startIndex = null) {
     clearTimeout(viewer.playback);
     const changed = viewer.lastData !== data;
@@ -1884,9 +1957,12 @@ function updateViewers(event) {
                 viewer.placeholder.hidden = false;
                 viewer.placeholder.textContent = "Sampling started · Waiting for first step...";
                 viewer.decoderBadge.hidden = true;
+                viewer.setWarning("");
                 viewer.setMeta(null, "Starting…");
                 viewer.frameCounter.textContent = "—";
                 viewer.snapshots = [];
+                viewer.baseWindows = new Map();
+                viewer.planWindows = [];
                 viewer.selectedSnapshot = -1;
                 viewer.live = true;
                 viewer.paused = false;
@@ -1895,10 +1971,14 @@ function updateViewers(event) {
             }
             if (viewer.run == null && event.run != null) viewer.run = event.run;
             if (viewer.run != null && event.run != null && viewer.run !== event.run) continue;
-            if (event.phase === "preview") {
+            if (event.phase === "plan") {
+                if (Array.isArray(event.plan?.windows)) viewer.planWindows = event.plan.windows;
+            } else if (event.phase === "preview") {
+                viewer.setWarning("");
                 if (event.history_start != null) {
                     while (viewer.snapshots.length && viewer.snapshots[0].completed < event.history_start) {
-                        viewer.snapshots.shift();
+                        const dropped = viewer.snapshots.shift();
+                        if (dropped?.window && !dropped.joint) viewer.baseWindows.set(dropped.window, dropped);
                         viewer.selectedSnapshot = Math.max(-1, viewer.selectedSnapshot - 1);
                     }
                 }
@@ -1912,6 +1992,12 @@ function updateViewers(event) {
                 }
             } else if (event.phase === "step") {
                 if (viewer.live && !viewer.snapshots.length) showStepStatus(viewer, event);
+            } else if (event.phase === "preview_warning") {
+                viewer.setWarning(event.message || "Live preview skipped due to insufficient VRAM headroom.");
+                if (!viewer.snapshots.length && event.message) {
+                    viewer.placeholder.textContent = event.message;
+                    viewer.setMeta(null, event.message);
+                }
             } else if (["error", "cancelled", "preview_error"].includes(event.phase)) {
                 viewer.setMeta(null, event.message || "Sampling cancelled");
                 if (!viewer.snapshots.length && event.message) viewer.placeholder.textContent = event.message;
@@ -3478,6 +3564,15 @@ app.registerExtension({
                     const selected = preview.run === viewer.run
                         ? snapshots.findIndex(snap => snap.completed != null && snap.completed === viewer.lastData?.completed)
                         : -1;
+                    viewer.planWindows = Array.isArray(preview.plan_windows) ? preview.plan_windows : [];
+                    viewer.baseWindows = new Map();
+                    if (preview.base_windows && typeof preview.base_windows === "object") {
+                        for (const [k, snap] of Object.entries(preview.base_windows)) {
+                            const win = Number(k);
+                            if (Number.isFinite(win) && snap) viewer.baseWindows.set(win, snap);
+                        }
+                    }
+                    viewer.setWarning(preview.warning || "");
                     viewer.snapshots = snapshots;
                     if (snapshots.length && (selected < 0 || (viewer.live && selected !== snapshots.length - 1))) {
                         viewer.showSnapshot(snapshots.length - 1, true);
@@ -3494,11 +3589,11 @@ app.registerExtension({
                         viewer.decoderBadge.hidden = true;
                         viewer.frameCounter.textContent = "—";
                         viewer.placeholder.hidden = false;
-                        viewer.placeholder.textContent = preview.error || "No preview frames";
+                        viewer.placeholder.textContent = preview.error || preview.warning || "No preview frames";
                         viewer.syncControls();
                     }
                     if (preview.error) viewer.setMeta(null, preview.error);
-                    else if (!snapshots.length) viewer.setMeta(null, "No preview frames");
+                    else if (!snapshots.length) viewer.setMeta(null, preview.warning || "No preview frames");
                 }
                 return result;
             };

@@ -898,5 +898,145 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
         self.assertEqual(saved["path"].name, "preview-3.npy")
         self.assertEqual(saved["arr"], ("array", (1, 8, 16, 3), True))
 
+    def test_preview_vram_warning_and_multiwindow_stitching(self):
+        import ctypes as c
+        import shutil
+        import subprocess
+        import tempfile
+        from unittest.mock import MagicMock
+        import native_worker
+
+        n = self.node
+        b = n.backend
+
+        # 1. _preview_vram_warning covers log-reported TAE disable and silent tae_headroom==0.
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "tela.log"
+            log.write_text("[tela:preview] disabling TAE preview for this render: VRAM budget exceeded\n", encoding="utf-8")
+            msg = b._preview_vram_warning(log)
+            self.assertIn("insufficient VRAM headroom", msg)
+            self.assertIn("VRAM budget exceeded", msg)
+
+            log.write_text("[tela:preview] disabling TAE preview for this render: unsupported shape\n", encoding="utf-8")
+            msg_other = b._preview_vram_warning(log)
+            self.assertIn("unsupported shape", msg_other)
+
+            log.write_text("[tela:dit] sampling\n", encoding="utf-8")
+            msg_diag = b._preview_vram_warning(log, {"denoised": True, "decoded_w": 0, "decoded_h": 0})
+            self.assertIn("insufficient VRAM headroom", msg_diag)
+            self.assertIsNone(b._preview_vram_warning(log, {"denoised": False, "decoded_w": 0}))
+
+        # 2. run_worker emits preview_warning on step-1 headroom skip and suppresses generic fallback error.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            events = [
+                {"phase": "sample", "total": 4},
+                {"phase": "preview_diagnostic", "message": "No preview frames on step 1",
+                 "denoised": True, "decoded_w": 0, "decoded_h": 0},
+                {"phase": "step", "index": 0, "total": 4, "completed": 1, "ms": 100.0},
+                {"phase": "preview_error", "message": "Tela returned no native TAEH3 frames. Check the model and engine log."},
+                {"phase": "done", "completed": 1, "timings_match": True, "peak_mib": 100},
+            ]
+            (root / "events.ndjson").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+            proc = MagicMock()
+            proc.poll.return_value = 0
+            proc.returncode = 0
+            seen = []
+            with (patch.object(b.system_memory, "virtual_memory_available", create=True, return_value=64000 << 20),
+                  patch.object(b, "model_management"),
+                  patch.object(b, "utils"),
+                  patch.object(b.subprocess, "Popen", return_value=proc)):
+                b.run_worker(root, MagicMock(), {"preview_frames": 16}, None, seen.append)
+            phases = [e["phase"] for e in seen]
+            self.assertIn("preview_warning", phases)
+            self.assertNotIn("preview_error", phases)
+
+        # 3. TelaPreview preserves warning without replacing it with generic config error.
+        cfg = n._preview_config()
+        out = n.TelaPreview.execute({"history": [], "warning": "Insufficient VRAM headroom", "config": cfg}).kwargs["ui"]["tela_preview"][0]
+        self.assertEqual(out["warning"], "Insufficient VRAM headroom")
+        self.assertNotIn("error", out)
+
+        # 4. native_worker sizes preview fps to preview_window_frames on multi-window renders.
+        opened = []
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            frame_buf = (c.c_uint8 * (5 * 32 * 32 * 3))()
+            latent_buf = (c.c_float * (24 * 2 * 2 * 2))()
+            api = MagicMock(utf8_paths=True)
+
+            def open_ex(opts, count, _cb, _ctx):
+                opened.extend(opts[i].decode() for i in range(count))
+                return 1
+
+            def spec(_e, ptr):
+                s = c.cast(ptr, c.POINTER(native_worker.OutputSpec)).contents
+                s.family, s.latent_c, s.fps = b"h3", 24, 24
+                return 0
+
+            def render_fn(_e, _in, ptr):
+                r = c.cast(ptr, c.POINTER(native_worker.Outputs)).contents
+                r.frames = c.cast(frame_buf, native_worker.RGB)
+                r.frame_count, r.height, r.width = 5, 32, 32
+                r.latent, r.latent_floats = c.cast(latent_buf, native_worker.PCM), len(latent_buf)
+                return 0
+
+            api.open_ex.side_effect = open_ex
+            api.get_output_spec.side_effect = spec
+            api.get_preview_frames = MagicMock(return_value=0)
+            api.render.side_effect = render_fn
+            job = dict(width=32, height=32, frames=430, preview_window_frames=90, preview_frames=16,
+                       pictures=[], guides=[], audio_refs=[], seed=1, prompt="",
+                       options=["preview=/tmp/taeh3.safetensors"])
+            with patch.object(native_worker, "_write_outputs", return_value=32000):
+                # Override output check by returning 5 frames? Just inspect open_ex option before render mismatch.
+                try:
+                    native_worker.render(directory, job, api)
+                except RuntimeError:
+                    pass
+            # round(24 * 16 / 90) == 4 (rather than round(24 * 16 / 430) == 1)
+            self.assertIn("preview=/tmp/taeh3.safetensors:fps=4", opened)
+
+        # 5. Verify web/tela.js composePreviewSnapshot stitches windows, trims overlap, preserves evicted windows, and handles joint.
+        if shutil.which("node"):
+            js = (Path(__file__).resolve().parents[1] / "web" / "tela.js").read_text(encoding="utf-8")
+            start = js.index("function previewFrames(data)")
+            end = js.index("function playPreview(", start)
+            snippet = js[start:end]
+            test_script = snippet + """
+const assert = require("assert");
+const planWindows = [
+    { start: 0, end: 90, overlap: 0 },
+    { start: 68, end: 158, overlap: 22 },
+    { start: 136, end: 226, overlap: 22 },
+];
+const mk = (prefix, n) => Array.from({ length: n }, (_, i) => `${prefix}_${i}`);
+const viewer = {
+    planWindows,
+    baseWindows: new Map([[1, { window: 1, windows: 3, step: 25, steps: 25, completed: 25, frames: mk("w1f", 8) }]]),
+    snapshots: [
+        { window: 2, windows: 3, step: 1, steps: 25, completed: 26, frames: mk("w2s1", 8) },
+        { window: 2, windows: 3, step: 25, steps: 25, completed: 50, frames: mk("w2f", 8) },
+        { window: 3, windows: 3, step: 2, steps: 25, completed: 52, frames: mk("w3s2", 8) },
+        { joint: true, windows: 3, step: 3, steps: 25, completed: 53, frames: mk("joint", 12) },
+    ],
+};
+// Step 26 (W2 step 1): W1 final (8) + W2s1 trimmed by round(8 * 22/90)=2 -> 6 frames => 14 total
+const c0 = composePreviewSnapshot(viewer, 0);
+assert.strictEqual(c0.readyWindows, 2);
+assert.strictEqual(c0.totalWindows, 3);
+assert.deepStrictEqual(c0.frames, [...mk("w1f", 8), ...mk("w2s1", 8).slice(2)]);
+// Step 52 (W3 step 2): W1 final (8) + W2 final trimmed (6) + W3s2 trimmed (6) => 20 total
+const c2 = composePreviewSnapshot(viewer, 2);
+assert.strictEqual(c2.readyWindows, 3);
+assert.deepStrictEqual(c2.frames, [...mk("w1f", 8), ...mk("w2f", 8).slice(2), ...mk("w3s2", 8).slice(2)]);
+// Joint step overrides stitching directly
+const c3 = composePreviewSnapshot(viewer, 3);
+assert.deepStrictEqual(c3.frames, mk("joint", 12));
+console.log("STITCH_OK");
+"""
+            res = subprocess.run(["node", "-e", test_script], capture_output=True, text=True, check=True)
+            self.assertIn("STITCH_OK", res.stdout)
+
 if __name__ == "__main__":
     unittest.main()

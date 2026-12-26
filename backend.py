@@ -649,6 +649,29 @@ def _engine_warnings(path):
                 yield "liteca_disabled", f"LiteCa Step Cache was bypassed by Tela ({reason})."
 
 
+def _preview_vram_warning(log_path, diagnostic=None):
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    for line in text.splitlines():
+        match = re.search(r"disabling TAE preview for this render:\s*(.+)", line, re.I)
+        if match:
+            reason = match.group(1).strip()
+            if re.search(r"vram|budget|memory|oom|alloc|headroom", reason, re.I):
+                return (
+                    f"Live preview disabled: insufficient VRAM headroom for TAEH3 ({reason}). "
+                    "Raise VRAM Budget or lower resolution/preview frames (rendering continues normally)."
+                )
+            return f"Live preview disabled by Tela: {reason}."
+    if diagnostic and diagnostic.get("denoised") and not diagnostic.get("decoded_w"):
+        return (
+            "Live preview skipped: insufficient VRAM headroom for TAEH3 under the current VRAM budget "
+            "(rendering continues normally). Raise VRAM Budget or lower resolution."
+        )
+    return None
+
+
 def _events(stream):
     while True:
         pos = stream.tell()
@@ -712,6 +735,8 @@ def run_group(workdir, engine, settings, plan, report, *, retry, reserve, **prev
         if options == settings["options"] and not settings["preview_frames"]:
             raise
     report({"phase": "warning", "message": f"{kind} allocation failed. Retrying this group once without live previews."})
+    if settings.get("preview_frames"):
+        report({"phase": "preview_warning", "message": f"Live preview disabled after {kind} OOM retry (rendering continues normally)."})
     # The first process has exited. Keep its input files but isolate event
     # streams, timing logs and any partially written outputs.
     fresh = workdir / "retry"
@@ -750,6 +775,7 @@ def run_worker(directory, runtime, job, plan, report, preview_max_resolution=102
     preview_meta = None
     pending_preview = None
     preview_enabled = preview_pool is not None
+    preview_warning_sent = None
     seen_warnings = set()
 
     def report_warnings():
@@ -853,8 +879,20 @@ def run_worker(directory, runtime, job, plan, report, preview_max_resolution=102
                             except OSError:
                                 pass
                             if phase == "preview_diagnostic":
+                                warn_msg = _preview_vram_warning(log_path, event)
+                                if warn_msg and warn_msg != preview_warning_sent:
+                                    preview_warning_sent = warn_msg
+                                    report({"phase": "preview_warning", "message": warn_msg})
+                                continue
+                            if (preview_warning_sent
+                                    and event.get("message", "").startswith("Tela returned no native TAEH3 frames")):
                                 continue
                         report(event)
+                        if phase == "step" and not captured and preview_enabled and preview_warning_sent is None:
+                            warn_msg = _preview_vram_warning(log_path)
+                            if warn_msg:
+                                preview_warning_sent = warn_msg
+                                report({"phase": "preview_warning", "message": warn_msg})
                         if captured:
                             preview_file = directory / f"preview-{event['completed']}.npy"
                             if not preview_enabled:
