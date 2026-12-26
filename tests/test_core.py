@@ -459,7 +459,7 @@ class RuntimeTests(unittest.TestCase):
             tokenizer.mkdir(parents=True)
             for filename in ("vocab.json", "merges.txt"):
                 (tokenizer / filename).touch()
-            for version in ("0.5.5", "0.5.6", "0.5.7", "0.5.12", "0.5.16", "0.5.19", "0.5.20", "0.5.21", "0.5.22"):
+            for version in ("0.5.5", "0.5.6", "0.5.7", "0.5.12", "0.5.16", "0.5.19", "0.5.20", "0.5.21", "0.5.22", "0.5.26", "0.6.0", "0.6.1"):
                 with self.subTest(version=version):
                     cli = CompletedProcess([], 0, f"sfumato tela {version} (abi v5)\n", "")
                     native = CompletedProcess([], 0, "5\n", "")
@@ -467,7 +467,7 @@ class RuntimeTests(unittest.TestCase):
                         result = runtime._validate(root / f"tela-{version}", root / "library", (), (), "")
                         self.assertEqual(result.version, version)
                         self.assertEqual(run.call_count, 2)
-            for version, abi in (("0.5.4", 5), ("0.6.0", 5), ("0.5.7-rc1", 5), ("0.5.8", 6)):
+            for version, abi in (("0.5.4", 5), ("0.7.0", 5), ("0.5.7-rc1", 5), ("0.5.8", 6)):
                 with self.subTest(version=version, abi=abi):
                     cli = CompletedProcess([], 0, f"sfumato tela {version} (abi v{abi})\n", "")
                     with patch.object(runtime, "_run", return_value=cli) as run:

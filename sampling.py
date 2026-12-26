@@ -70,22 +70,40 @@ def spectral_option(mode, delta, min_scale, schedule):
     return f"{prefix}:" + ",".join(stages)
 
 
-def spectral_option_for_engine(option, engine_patch):
+def _normalize_engine_version(engine_version):
+    if isinstance(engine_version, int) and not isinstance(engine_version, bool):
+        return (0, 5, engine_version)
+    if isinstance(engine_version, tuple) and len(engine_version) == 3:
+        return engine_version
+    return None
+
+
+def spectral_option_for_engine(option, engine_version):
     """Adapt canonical Tela 0.5.24+ spectral syntax for the active engine version."""
     if not option:
         return None
-    if engine_patch is None or engine_patch < 23:
+    ver = _normalize_engine_version(engine_version)
+    if ver is None or ver < (0, 5, 23):
         raise ValueError("Spectral Tracing requires Tela 0.5.23 or later. Update in Tela Engine Manager or turn Spectral off.")
     head, sep, rest = option.partition(":")
     if head == "speed":
-        if engine_patch < 24:
+        if ver < (0, 5, 24):
             raise ValueError("Spectral Tracing speed mode requires Tela 0.5.24 or later. Update in Tela Engine Manager or choose on / fixed.")
         return option
     if head == "fixed":
-        return option if engine_patch == 23 else (f"on:{rest}" if sep else "on")
-    if head == "on" and "@" in rest and engine_patch == 23:
+        return option if ver == (0, 5, 23) else (f"on:{rest}" if sep else "on")
+    if head == "on" and "@" in rest and ver == (0, 5, 23):
         return f"fixed:{rest}"
     return option
+
+
+def validate_prefix_noise_aug(value):
+    """Validate Tela 0.6.0+ --prefix-noise-aug in [0, 0.5]."""
+    if value is None:
+        return 0.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0.0 <= float(value) <= 0.5:
+        raise ValueError("Prefix Noise Aug must be a finite number in [0, 0.5].")
+    return float(value)
 
 
 def liteca_bypass_reasons(*, step_count, sampler, has_slg=False, keyframe_until=0.0,
@@ -353,6 +371,11 @@ def gb_to_mib(value):
     if not math.isfinite(value) or not 0 <= value <= 1024:
         raise ValueError("Memory settings must be between 0 and 1024 GB.")
     return math.ceil(value * 1024)
+
+
+def host_reserve_mib(total_mib):
+    # Tela core/os.h host_reserve_bytes, rounded up to the planner's MiB.
+    return math.ceil(min(total_mib / 4, max(512, min(4096, total_mib / 8))))
 
 
 def clamp_vram(total, limit, reserve):
@@ -789,6 +812,20 @@ class WindowPlan:
     host_cap_mib: int
     stages_mib: dict
     gpu_stages_mib: dict
+    ram_reserve_mib: int
+    decode_rgb_mib: int
+
+    def check_decode_ram(self, free_mib, phase):
+        # After model loading, resident weights and input buffers have already
+        # reduced free RAM. Only check the still outstanding RGB allocation.
+        required = self.ram_reserve_mib + self.decode_rgb_mib
+        if free_mib < required:
+            raise RuntimeError(
+                f"H3 decode RAM preflight ({phase}): {free_mib} MiB free, "
+                f"need at least {required} MiB ({self.ram_reserve_mib} reserved + "
+                f"{self.decode_rgb_mib} decoded RGB). Short by {required - free_mib} MiB. "
+                "Free system RAM, lower resolution or shorten the clip."
+            )
 
     def display(self, prompts):
         result = asdict(self)
@@ -860,6 +897,7 @@ def plan_windows(work, prompt_count, resources, *, policy="auto", manual_frames=
                                               else "pin") if blend == "auto" else blend,
                 windows, gpu, cpu, vram, visible_gpu, visible_ram, ram, stages_mib,
                 {k: math.ceil(v / MIB) for k, v in work.vram_stages(actual).items()},
+                ram_reserve, math.ceil(probe.width * probe.height * probe.frames * 3 / MIB),
             ))
             if len(windows) == 1:
                 break
@@ -874,7 +912,7 @@ def plan_windows(work, prompt_count, resources, *, policy="auto", manual_frames=
     if cpu > ram:
         hint = "Reduce group size or resolution." if work.file_output else "Try Video output without Images."
         raise ValueError(f"Insufficient estimated system RAM{context}: {stage} needs {cpu} MiB, "
-                         f"but the cap after reserve is {ram} MiB. {hint}")
+                         f"but the cap is {ram} MiB ({visible_ram} MiB available, {ram_reserve} MiB reserved). {hint}")
     raise ValueError(f"Insufficient estimated CUDA VRAM{context}: {gpu} MiB needed and {vram} MiB available under the cap. Lower the resolution or adjust the window or cap.")
 
 

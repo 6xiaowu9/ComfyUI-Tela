@@ -23,7 +23,7 @@
       "title": "06 · Guide / 使用说明",
       "properties": {},
       "widgets_values": [
-        "【06 · 长视频分组续写 · 0.5.21 原生 extend 音视频双锁】\n1. Execution Mode=grouped + Continuation=extend（0.5.21+）：组间以无损 MKV 通过 --extend 潜空间硬锁，FL2VA/Ref2VA/Hybrid 均适用。\n2. Window Overlap=39（关键）：命中 39+51k 网格，同时硬锁【视频 + 生成音频】；若设为 22 则自动退为纯视频硬锁（:no-audio）。\n3. 本例 4 窗 × 90f（重叠 39f）共 243 帧（~10.1 秒），每组 2 窗；可继续串联窗口扩展更长剧情，并已开启 Resume Groups 断点续跑。\n4. 若使用 <= 4 步蒸馏 LoRA 跑多窗，请关闭 Advanced Options 中的 Spark Reblock Reuse。\n\n---\n[06 · Long Video Grouped Rendering · Native extend Video+Audio Lock (0.5.21+)]\n1. Execution Mode=grouped + Continuation=extend (0.5.21+): Bridges groups via lossless MKV + native --extend latent lock (works on FL2VA/Ref2VA/Hybrid).\n2. Window Overlap=39 (key): Matches the 39+51k grid to lock BOTH video and generated audio; Overlap=22 locks video only (:no-audio).\n3. 4 windows x 90f (overlap 39f) = 243 frames (~10.1s), 2 windows/group. Chain more Tela Window nodes for longer clips; Resume Groups is enabled.\n4. For <= 4-step distilled LoRAs on multi-window runs, disable Spark Reblock Reuse in Advanced Options."
+        "【06 · 长视频分组续写 · 原生 extend 音视频双锁（0.6.0+ 无损潜空间串联）】\n1. Execution Mode=grouped + Continuation=extend（0.5.21+）：Tela 0.6.0+ 组间直接以无损潜空间 extend-N.safetensors 通过 --extend 串联（零 VAE 往返损耗；0.5.21–0.5.26 自动回退无损 MKV），可在 Advanced Options 调节 Prefix Noise Aug（如 0.05–0.10）平滑接缝，FL2VA/Ref2VA/Hybrid 均适用。\n2. Window Overlap=39（关键）：命中 39+51k 网格，同时硬锁【视频 + 生成音频】；若设为 22 则自动退为纯视频硬锁（:no-audio）。\n3. 本例 4 窗 × 90f（重叠 39f）共 243 帧（~10.1 秒），每组 2 窗；可继续串联窗口扩展更长剧情，并已开启 Resume Groups 断点续跑。\n4. 若使用 <= 4 步蒸馏 LoRA 跑多窗，请关闭 Advanced Options 中的 Spark Reblock Reuse。\n\n---\n[06 · Long Video Grouped Rendering · Native extend Video+Audio Lock (0.6.0+ Lossless Latent)]\n1. Execution Mode=grouped + Continuation=extend (0.5.21+): Tela 0.6.0+ chains groups losslessly via extend-N.safetensors + --extend (zero VAE round-trip; 0.5.21-0.5.26 falls back to lossless MKV). Optionally tune Prefix Noise Aug (0.05-0.10) in Advanced Options (works on FL2VA/Ref2VA/Hybrid).\n2. Window Overlap=39 (key): Matches the 39+51k grid to lock BOTH video and generated audio; Overlap=22 locks video only (:no-audio).\n3. 4 windows x 90f (overlap 39f) = 243 frames (~10.1s), 2 windows/group. Chain more Tela Window nodes for longer clips; Resume Groups is enabled.\n4. For <= 4-step distilled LoRAs on multi-window runs, disable Spark Reblock Reuse in Advanced Options."
       ],
       "color": "#233",
       "bgcolor": "#2a3441"
@@ -318,7 +318,8 @@
         true,
         "auto",
         "off",
-        "off"
+        "off",
+        0.0
       ]
     },
     {

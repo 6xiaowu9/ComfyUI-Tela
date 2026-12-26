@@ -27,13 +27,14 @@ class EngineManagerTests(unittest.TestCase):
         def release(tag, digest="sha256:" + "a" * 64, **flags):
             return dict(tag_name=tag, assets=[dict(name=self.asset, digest=digest)], **flags)
 
-        releases = [release("v0.6.0"), release("v0.5.99", draft=True), release("v0.5.98", prerelease=True),
-                    release("v0.5.97", None), release("v0.5.96"), release("v0.5.4")]
+        releases = [release("v0.7.0"), release("v0.6.99", draft=True), release("v0.6.98", prerelease=True),
+                    release("v0.6.97", None), release("v0.6.96"), release("v0.5.4")]
         with patch.object(runtime, "urlopen", side_effect=[io.BytesIO(json.dumps(releases).encode()), OSError("offline")]) as fetch:
             catalog = runtime.engine_versions()
-            self.assertEqual(catalog["latest"], "0.6.0")
-            self.assertEqual(catalog["available"][:2], ["0.5.96", runtime.VERSION])
+            self.assertEqual(catalog["latest"], "0.7.0")
+            self.assertEqual(catalog["available"][:2], ["0.6.96", runtime.VERSION])
             self.assertNotIn("0.5.4", catalog["available"])
+            self.assertNotIn("0.7.0", catalog["available"])
             self.assertEqual(runtime.engine_versions(), catalog)
             self.assertEqual(fetch.call_count, 1)
             self.assertIn("offline", runtime.engine_versions(refresh=True)["warning"])
@@ -93,7 +94,7 @@ class EngineManagerTests(unittest.TestCase):
 
     def test_invalid_selection_and_server_policy(self):
         with patch.object(runtime, "urlopen") as fetch:
-            for version in ("../../tela", "0.6.0", "0.5.4", None):
+            for version in ("../../tela", "0.7.0", "0.5.4", None):
                 with self.assertRaises(ValueError):
                     runtime.select_version(version, 0)
             with patch.dict(runtime.os.environ, TELA_EXECUTABLE="/locked"):
@@ -379,11 +380,14 @@ class EngineManagerTests(unittest.TestCase):
             self.assertIn(asset_134, fetch.call_args.args[0].full_url)
             self.assertEqual(runtime.installed_variants().get(version), "cu134")
 
-    def test_0526_checksums_and_doctor_kernel_image_probe(self):
-        self.assertEqual(runtime.VERSION, "0.5.26")
-        for ver in ("0.5.20", "0.5.21", "0.5.22", "0.5.23", "0.5.24", "0.5.25", "0.5.26"):
+    def test_061_checksums_and_doctor_kernel_image_probe(self):
+        self.assertEqual(runtime.VERSION, "0.6.1")
+        for ver in ("0.5.20", "0.5.21", "0.5.22", "0.5.23", "0.5.24", "0.5.25", "0.5.26", "0.6.0", "0.6.1"):
             self.assertIn(ver, runtime._PINNED)
             self.assertEqual(len(runtime._PINNED[ver]), 4)
+        self.assertTrue(runtime.update_available("0.5.26"))
+        self.assertTrue(runtime.update_available("0.6.0"))
+        self.assertFalse(runtime.update_available("0.6.1"))
 
         fake_engine = runtime.Runtime(self.root / "tela.exe", self.root / "tela.dll", self.root, "0.5.21")
         bad_payload = json.dumps({
@@ -392,7 +396,7 @@ class EngineManagerTests(unittest.TestCase):
             "gpu": {"ok": True, "name": "Tesla T4", "cc": 75, "support": "no_kernel_image",
                     "kernel_image_ok": False, "kernel_image_error": "cudaErrorNoKernelImageForDevice",
                     "vram_free_mb": 14000, "vram_total_mb": 15000},
-            "host": {"ram_avail_mb": 32000},
+            "host": {"ram_avail_mb": 32000, "ram_total_mb": 32768},
             "media": {"ffmpeg": True, "ffprobe": True},
         })
         ok_payload = json.dumps({
@@ -401,7 +405,7 @@ class EngineManagerTests(unittest.TestCase):
             "gpu": {"ok": True, "name": "Tesla T4", "cc": 75, "support": "supported",
                     "kernel_image_ok": True, "kernel_image_error": "",
                     "vram_free_mb": 14000, "vram_total_mb": 15000},
-            "host": {"ram_avail_mb": 32000},
+            "host": {"ram_avail_mb": 32000, "ram_total_mb": 32768},
             "media": {"ffmpeg": True, "ffprobe": True},
         })
 
@@ -415,6 +419,7 @@ class EngineManagerTests(unittest.TestCase):
 
         with patch.object(runtime, "_run", return_value=_Proc(ok_payload)):
             info = runtime.doctor(fake_engine, 0)
+            self.assertEqual(info["ram_total_mib"], 32768)
             self.assertTrue(info["kernel_image_ok"])
             self.assertEqual(info["cuda_architectures"], "75;80;86;89;90;120")
             self.assertEqual(info["gpu_support"], "supported")

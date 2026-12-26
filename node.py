@@ -457,7 +457,8 @@ class TelaAdvancedOptions(io.ComfyNode):
                 io.Float.Input("video_vram_reserve_gb", display_name="VRAM Reserve (GB)", default=0.0, min=0, max=1024,
                                step=0.25, optional=True),
                 io.Float.Input("video_ram_reserve_gb", display_name="RAM Reserve (GB)", default=0.0, min=0, max=1024,
-                               step=0.25, optional=True),
+                               step=0.25, optional=True,
+                               tooltip="H3 uses the larger of this value and Tela's automatic host reserve for preflight."),
                 io.Float.Input("cfg", display_name="CFG", default=1.0, min=1, max=100, step=0.1, optional=True,
                                tooltip="Classifier-free guidance. Values above 1 require a single sampling window."),
                 io.String.Input("negative_prompt", display_name="Negative Prompt", optional=True, force_input=True,
@@ -491,6 +492,9 @@ class TelaAdvancedOptions(io.ComfyNode):
                 _enum("step_cache", list(sampling.STEP_CACHE_MODES), display_name="Step Cache",
                       default="off", optional=True,
                       tooltip="Step-level DiT cache (Tela 0.5.24+): liteca delivers 1.7x-1.8x speedup on 10+ step deterministic ODE runs (euler, piflow, res_multistep, dpmpp_2m) with zero tuning knobs."),
+                io.Float.Input("prefix_noise_aug", display_name="Prefix Noise Aug", default=0.0, min=0.0, max=0.5, step=0.01,
+                               optional=True,
+                               tooltip="Asymmetric flow-matching noise augmentation on pinned video prefix frames (Tela 0.6.0+, e.g. 0.05-0.10 for --extend and pin/warmup windows; rejected with Video Dub)."),
             ],
             outputs=[ADVANCED_OPTIONS.Output("advanced_options", display_name="Advanced Options")],
         )
@@ -514,7 +518,8 @@ class TelaAdvancedOptions(io.ComfyNode):
                 video_shift=12.0, audio_shift=3.0, swiglu_quant=False, spark_reblock_reuse=True,
                 refiner_residency="auto", cuda_graph="off",
                 plato_key=NONE, keyframe_until=0.0, prompt_only_refs="", use_guide_audio=False,
-                audio_lock_window="", resume_groups=False, retry_group_oom=True, step_cache="off"):
+                audio_lock_window="", resume_groups=False, retry_group_oom=True, step_cache="off",
+                prefix_noise_aug=0.0):
         sampling.sampler_name(native_sampler)
         if window_count not in ("auto", "match_inputs"):
             raise ValueError("Invalid Window Count setting. Choose auto or match_inputs.")
@@ -530,6 +535,7 @@ class TelaAdvancedOptions(io.ComfyNode):
             raise ValueError("Invalid CUDA Graph mode. Choose off, auto, or on.")
         if step_cache not in sampling.STEP_CACHE_MODES:
             raise ValueError("Invalid Step Cache mode. Choose off or liteca.")
+        prefix_noise_aug = sampling.validate_prefix_noise_aug(prefix_noise_aug)
         for value in (vram_limit_gb, ram_budget_gb, video_vram_reserve_gb, video_ram_reserve_gb):
             sampling.gb_to_mib(0 if value is None else value)
         if not (0.1 <= video_shift <= 40 and 0.1 <= audio_shift <= 40):
@@ -559,6 +565,7 @@ class TelaAdvancedOptions(io.ComfyNode):
             "refiner_residency": refiner_residency,
             "cuda_graph": cuda_graph,
             "step_cache": step_cache,
+            "prefix_noise_aug": prefix_noise_aug,
             "plato_key": plato_key,
             "keyframe_until": keyframe_until,
             "prompt_only_refs": prompt_only_refs,
@@ -645,9 +652,9 @@ class TelaRelayVSR(io.ComfyNode):
         model_management.soft_empty_cache()
         gc.collect()
         engine, resources = runtime.ensure(device)
-        minimum = 20 if scale == "x4" else 19
-        if (runtime._supported_patch(engine.version) or 0) < minimum:
-            raise ValueError(f"RelayVSR {scale} requires Tela 0.5.{minimum} or later.")
+        minimum = (0, 5, 20) if scale == "x4" else (0, 5, 19)
+        if not runtime.version_at_least(engine.version, minimum):
+            raise ValueError(f"RelayVSR {scale} requires Tela {'.'.join(map(str, minimum))} or later.")
         vram = resources["vram_mib"] - 512
         if vram <= 0:
             raise RuntimeError("Insufficient free VRAM for RelayVSR after the 512 MiB reserve.")
@@ -732,6 +739,7 @@ class TelaVideoDub(io.ComfyNode):
         refiner_residency = adv_opts.get("refiner_residency", "auto")
         cuda_graph = adv_opts.get("cuda_graph", "off")
         step_cache = adv_opts.get("step_cache", "off")
+        prefix_noise_aug = sampling.validate_prefix_noise_aug(adv_opts.get("prefix_noise_aug", 0.0))
         plato_key = adv_opts.get("plato_key", NONE)
         audio_lock_window = adv_opts.get("audio_lock_window", "")
 
@@ -764,6 +772,8 @@ class TelaVideoDub(io.ComfyNode):
             raise ValueError("Tela Guidance CFG stages require CFG > 1.0 in Tela Advanced Options.")
         if audio_mode == "none":
             raise ValueError("Tela Video Dub cannot be combined with Audio Mode = none.")
+        if prefix_noise_aug > 0:
+            raise ValueError("Prefix Noise Aug cannot be combined with Tela Video Dub (--dub).")
         active_sampler = sampling.sampler_name(native_sampler if sampler is None else sampler)
 
         model = backend.model_path("diffusion_models", checkpoint)
@@ -801,11 +811,13 @@ class TelaVideoDub(io.ComfyNode):
         model_management.soft_empty_cache()
         gc.collect()
         engine, resources = runtime.ensure(device)
-        engine_patch = runtime._supported_patch(engine.version)
-        if engine_patch is None or engine_patch < 21:
+        engine_ver = runtime.supported_version(engine.version)
+        if not runtime.version_at_least(engine_ver, (0, 5, 21)):
             raise ValueError("Tela Video Dub (--dub) requires Tela 0.5.21 or later.")
-        if step_cache == "liteca" and engine_patch < 24:
+        if step_cache == "liteca" and not runtime.version_at_least(engine_ver, (0, 5, 24)):
             raise ValueError("LiteCa Step Cache requires Tela 0.5.24 or later.")
+        if report_quant.get("uses_quantization_metadata") and not runtime.version_at_least(engine_ver, (0, 6, 0)):
+            raise ValueError("Checkpoints using _quantization_metadata without .comfy_quant tensors require Tela 0.6.0 or later.")
         if not resources["has_image_tools"]:
             raise RuntimeError("Tela Video Dub needs ffmpeg and ffprobe (on PATH or via TELA_FFMPEG/TELA_FFPROBE).")
 
@@ -952,7 +964,7 @@ class TelaH3Sampler(io.ComfyNode):
                              tooltip="Upper bound. 0 fits as many windows as the budgets allow."),
                 _enum("continuation", ["independent", "anchor", "overlap_video", "extend"], display_name="Group Continuation",
                       default="overlap_video", optional=True,
-                      tooltip="Anchor takes the next group's first frame from the overlap. Overlap Video guides its first window with the overlap clip. Extend (Tela 0.5.21+) locks the overlap frames (and 39+51k audio) natively in latent space via --extend."),
+                      tooltip="Anchor takes the next group's first frame from the overlap. Overlap Video guides its first window with the overlap clip. Extend (Tela 0.5.21+; lossless latent chaining on 0.6.0+) locks the overlap frames (and 39+51k audio) natively in latent space via --extend."),
                 io.Boolean.Input("return_latent", display_name="Return Latent (Video)", default=False, optional=True),
                 io.Boolean.Input("archive_latents", display_name="Archive Latents (Video)", default=False, optional=True,
                                  tooltip="Keep the pre-upscale video and full H3 latent per render in output/tela_latents. Includes group overlaps."),
@@ -1036,7 +1048,7 @@ class TelaH3Sampler(io.ComfyNode):
                 audio_mode="generate", cfg=1.0, negative_prompt=None, audio_shift=3.0, keyframe_until=0,
                 native_sampler="euler", swiglu_quant=False, audio_lock_window="", plato_key=NONE,
                 dials=None, controlnet=None, guidance=None, spark_reblock_reuse=True, prompt_only_refs="",
-                refiner_residency="auto", cuda_graph="off", step_cache="off",
+                refiner_residency="auto", cuda_graph="off", step_cache="off", prefix_noise_aug=0.0,
                 output_mode="auto", execution_mode="native", group_size=6, continuation="overlap_video",
                 resume_groups=False, return_latent=False, video_vram_reserve_gb=0.0, video_ram_reserve_gb=0.0, retry_group_oom=True,
                 archive_latents=False, advanced_options=None, spectral=None):
@@ -1060,6 +1072,7 @@ class TelaH3Sampler(io.ComfyNode):
             refiner_residency = adv_opts.get("refiner_residency", refiner_residency)
             cuda_graph = adv_opts.get("cuda_graph", cuda_graph)
             step_cache = adv_opts.get("step_cache", step_cache)
+            prefix_noise_aug = adv_opts.get("prefix_noise_aug", prefix_noise_aug)
             plato_key = adv_opts.get("plato_key", plato_key)
             keyframe_until = adv_opts.get("keyframe_until", keyframe_until)
             prompt_only_refs = adv_opts.get("prompt_only_refs", prompt_only_refs)
@@ -1185,6 +1198,7 @@ class TelaH3Sampler(io.ComfyNode):
                 raise ValueError("Invalid Refiner Residency. Choose auto or host.")
             if cuda_graph not in sampling.CUDA_GRAPH_MODES:
                 raise ValueError("Invalid CUDA Graph mode. Choose off, auto, or on.")
+            prefix_noise_aug = sampling.validate_prefix_noise_aug(prefix_noise_aug)
             if guidance_needs_cfg and cfg <= 1:
                 raise ValueError("Tela Guidance CFG stages (zero-star, apg, tcfg, norm) require CFG > 1.0 in Tela Advanced Options.")
             if guidance_has_slg and controlnet is not None:
@@ -1430,10 +1444,10 @@ class TelaH3Sampler(io.ComfyNode):
             model_management.soft_empty_cache()
             gc.collect()
             engine, resources = runtime.ensure(device, install_report)
-            engine_patch = runtime._supported_patch(engine.version)
+            engine_ver = runtime.supported_version(engine.version)
             preview_model = None
             if client is not None and preview_cfg["preview_frames"]:
-                if engine_patch is None or engine_patch < 22:
+                if not runtime.version_at_least(engine_ver, (0, 5, 22)):
                     report({"phase": "preview_error", "message": "Native TAEH3 requires Tela 0.5.22 or later."})
                 else:
                     try:
@@ -1455,54 +1469,60 @@ class TelaH3Sampler(io.ComfyNode):
                 reference_loads=reference_loads, with_audio=audio_mode != "none",
                 file_output=file_output, return_latent=return_latent, guide_rgb_sizes=tuple(file_guides),
             )
-            if ram_budget and (engine_patch is None or engine_patch < 9):
+            if ram_budget and not runtime.version_at_least(engine_ver, (0, 5, 9)):
                 raise ValueError("RAM Budget requires Tela 0.5.9 or later.")
-            if sampler == "res_2s" and (engine_patch is None or engine_patch < 19):
+            if sampler == "res_2s" and not runtime.version_at_least(engine_ver, (0, 5, 19)):
                 raise ValueError("res_2s sampler requires Tela 0.5.19 or later.")
-            if not swiglu_quant and (engine_patch is None or engine_patch < 19):
+            if not swiglu_quant and not runtime.version_at_least(engine_ver, (0, 5, 19)):
                 raise ValueError("Disabling SwiGLU Quant requires Tela 0.5.19 or later.")
-            if audio_lock is not None and (engine_patch is None or engine_patch < 19):
+            if audio_lock is not None and not runtime.version_at_least(engine_ver, (0, 5, 19)):
                 raise ValueError("Audio Lock Window requires Tela 0.5.19 or later.")
-            if plato_path is not None and (engine_patch is None or engine_patch < 19):
+            if plato_path is not None and not runtime.version_at_least(engine_ver, (0, 5, 19)):
                 raise ValueError("Plato Key requires Tela 0.5.19 or later.")
-            if active_dials and (engine_patch is None or engine_patch < 20):
+            if active_dials and not runtime.version_at_least(engine_ver, (0, 5, 20)):
                 raise ValueError("Dials require Tela 0.5.20 or later.")
-            if controlnet is not None and (engine_patch is None or engine_patch < 20):
+            if controlnet is not None and not runtime.version_at_least(engine_ver, (0, 5, 20)):
                 raise ValueError("ControlNet requires Tela 0.5.20 or later.")
-            if not spark_reblock_reuse and (engine_patch is None or engine_patch < 20):
+            if not spark_reblock_reuse and not runtime.version_at_least(engine_ver, (0, 5, 20)):
                 raise ValueError("Disabling Spark Reblock Reuse requires Tela 0.5.20 or later.")
-            if prompt_refs_opt and (engine_patch is None or engine_patch < 20):
+            if prompt_refs_opt and not runtime.version_at_least(engine_ver, (0, 5, 20)):
                 raise ValueError("Prompt-Only Refs requires Tela 0.5.20 or later.")
-            if report_quant.get("unpruned_adaln") and (engine_patch is None or engine_patch < 21):
+            if report_quant.get("unpruned_adaln") and not runtime.version_at_least(engine_ver, (0, 5, 21)):
                 raise ValueError("Unpruned Comfy-Org H3 checkpoints require Tela 0.5.21 or later (or use a pruned checkpoint).")
-            spectral_wire = sampling.spectral_option_for_engine(spectral_opt, engine_patch)
-            if step_cache == "liteca" and (engine_patch is None or engine_patch < 24):
+            if report_quant.get("uses_quantization_metadata") and not runtime.version_at_least(engine_ver, (0, 6, 0)):
+                raise ValueError("Checkpoints using _quantization_metadata without .comfy_quant tensors require Tela 0.6.0 or later.")
+            spectral_wire = sampling.spectral_option_for_engine(spectral_opt, engine_ver)
+            if step_cache == "liteca" and not runtime.version_at_least(engine_ver, (0, 5, 24)):
                 raise ValueError("LiteCa Step Cache requires Tela 0.5.24 or later.")
-            if has_guidance and (engine_patch is None or engine_patch < 21):
+            if has_guidance and not runtime.version_at_least(engine_ver, (0, 5, 21)):
                 raise ValueError("Tela Guidance (--guidance / --slg) requires Tela 0.5.21 or later.")
-            if refiner_residency == "host" and (engine_patch is None or engine_patch < 21):
+            if refiner_residency == "host" and not runtime.version_at_least(engine_ver, (0, 5, 21)):
                 raise ValueError("Host Refiner Residency requires Tela 0.5.21 or later.")
-            if cuda_graph != "off" and (engine_patch is None or engine_patch < 21):
+            if cuda_graph != "off" and not runtime.version_at_least(engine_ver, (0, 5, 21)):
                 raise ValueError("CUDA Graph requires Tela 0.5.21 or later.")
-            if grouped and continuation == "extend" and (engine_patch is None or engine_patch < 21):
+            if grouped and continuation == "extend" and not runtime.version_at_least(engine_ver, (0, 5, 21)):
                 raise ValueError("Extend group continuation requires Tela 0.5.21 or later.")
+            if prefix_noise_aug > 0 and not runtime.version_at_least(engine_ver, (0, 6, 0)):
+                raise ValueError("Prefix Noise Aug requires Tela 0.6.0 or later.")
             total = resources.get("vram_total_mib", resources["vram_mib"])
             vram_limit, vram_reserve = sampling.clamp_vram(total, vram_limit, vram_reserve)
             report({"phase": "vram", "total": total, "limit": vram_limit, "reserve": vram_reserve})
-            native_hybrid = engine_patch is not None and engine_patch >= 12 and resources["has_image_tools"]
+            native_hybrid = runtime.version_at_least(engine_ver, (0, 5, 12)) and resources["has_image_tools"]
             if mode == "FL2VA" and not resources["has_image_tools"]:
                 raise RuntimeError("Tela's native first/last-frame decoder needs ffmpeg and ffprobe (on PATH or via TELA_FFMPEG/TELA_FFPROBE).")
             if controlnet is not None and not resources["has_image_tools"]:
                 raise RuntimeError("Tela ControlNet media decoding needs ffmpeg and ffprobe (on PATH or via TELA_FFMPEG/TELA_FFPROBE).")
             ram_mib = min(resources["ram_mib"], system_memory.virtual_memory_available() // sampling.MIB)
+            ram_reserve = max(ram_reserve, sampling.host_reserve_mib(resources.get("ram_total_mib", 0)))
             window_policy = "auto" if len(entries) == 1 and len(parts) > 1 else "single" if window_frames >= frames else "manual"
             budgets = dict(manual_frames=window_frames, overlap=window_overlap, blend=window_blend,
                            vram_limit=vram_limit, ram_limit=ram_budget, vram_reserve=vram_reserve, ram_reserve=ram_reserve)
             available = (resources["vram_mib"], ram_mib)
+            use_latent_extend = grouped and continuation == "extend" and runtime.version_at_least(engine_ver, (0, 6, 0))
             if grouped:
                 if continuation == "anchor" and not resources["has_image_tools"]:
                     raise RuntimeError("Group anchors require Tela image tools.")
-                if continuation == "extend" and not resources["has_image_tools"]:
+                if continuation == "extend" and not use_latent_extend and not resources["has_image_tools"]:
                     raise RuntimeError("Extend continuation requires ffmpeg and ffprobe.")
                 if window_policy == "auto":
                     grid = sampling.plan_windows(work, len(parts), available, fit_one_window=True, **budgets)
@@ -1578,6 +1598,7 @@ class TelaH3Sampler(io.ComfyNode):
                 peak = max(groups, key=lambda g: g.plan.ram_mib).plan
                 gpu_peak = max(groups, key=lambda g: g.plan.gpu_mib).plan
                 plan_view.update(ram_mib=peak.ram_mib, stages_mib=peak.stages_mib,
+                                 decode_rgb_mib=max(g.plan.decode_rgb_mib for g in groups),
                                  gpu_mib=gpu_peak.gpu_mib, gpu_stages_mib=gpu_peak.gpu_stages_mib)
                 plan_view.update(input_frames=frames, windows=[
                     {"start": a, "end": b, "overlap": windows_layout[i - 1][1] - a if i else 0, "prompt": min(i + 1, len(parts))}
@@ -1602,8 +1623,15 @@ class TelaH3Sampler(io.ComfyNode):
                     if resume_root and resume_root.stat().st_dev != temp.stat().st_dev:
                         disk += max(latent_sizes)
                 if grouped and continuation in ("overlap_video", "extend"):
-                    requirements.append(("overlap references", resume_root or temp,
-                                         width * height * 3 * sum(g.skip for g in groups)))
+                    if use_latent_extend:
+                        overlap_bytes = sum(
+                            sampling.latent_length(g.skip) * (width // 16) * (height // 16) * 24 * 4
+                            + g.skip * 1024 + 65536
+                            for g in groups if g.skip
+                        )
+                    else:
+                        overlap_bytes = width * height * 3 * sum(g.skip for g in groups)
+                    requirements.append(("overlap references", resume_root or temp, overlap_bytes))
                 if resume_root:
                     requirements.append(("resume", resume_root, video_disk // 2))
                     if temp.stat().st_dev == resume_root.stat().st_dev:
@@ -1691,6 +1719,8 @@ class TelaH3Sampler(io.ComfyNode):
                     options.append(f"cuda-graph={cuda_graph}")
                 if effective_step_cache != "off":
                     options.append(f"step-cache={effective_step_cache}")
+                if prefix_noise_aug > 0:
+                    options.append(f"prefix-noise-aug={prefix_noise_aug:g}")
                 if guidance_opt:
                     options.append(f"guidance={guidance_opt}")
                 if slg_opt:
@@ -1818,7 +1848,8 @@ class TelaH3Sampler(io.ComfyNode):
                         model_management.throw_exception_if_processing_interrupted, resume_root=resume_root,
                         signature=signature, generated_audio=track is None and audio_mode != "none",
                         fixed_audio=track, continuation=continuation if grouped else "independent",
-                        archive_dir=archive_dir, extend_audio_lock=track is None and audio_mode == "generate")
+                        archive_dir=archive_dir, extend_audio_lock=track is None and audio_mode == "generate",
+                        extend_latent=use_latent_extend)
                     if archive_dir:
                         result["latent_archive"] = f"tela_latents/{execution}/manifest.json"
                     outputs, video = backend.file_outputs(directory, target, audio_info,
@@ -1827,6 +1858,7 @@ class TelaH3Sampler(io.ComfyNode):
                        "width": width, "height": height, "frames": frames, "seed": seed, "sampler": sampler,
                        "scheduler": scheduler, "step_count": step_count, "total_steps": total_steps,
                        "spectral": spectral_wire, "step_cache": effective_step_cache,
+                       "prefix_noise_aug": prefix_noise_aug,
                        "mode": mode, "capability": capability, "unpruned_adaln": bool(report_quant.get("unpruned_adaln")),
                        "controlnet": controlnet is not None, "guidance": guidance_opt, "slg": slg_opt,
                        "audio_mode": audio_mode, "reference_selection": reference_selection,
@@ -2035,7 +2067,7 @@ def register_routes():
             if "path" in data and (not _local_engine_access(request) or request.content_type != "application/json"):
                 return web.json_response({"message": "Local paths require a local ComfyUI session."}, status=403)
             if "version" in data and (not isinstance(data["version"], str)
-                                      or runtime._supported_patch(data["version"]) is None):
+                                      or runtime.supported_version(data["version"]) is None):
                 raise ValueError("Unsupported Tela version.")
             variant = runtime._normalize_variant(data.get("variant")) if "variant" in data else None
             if variant is not None:

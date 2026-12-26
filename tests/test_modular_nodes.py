@@ -245,7 +245,7 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             "keyframe_until", "prompt_only_refs",
             "use_guide_audio", "audio_lock_window",
             "resume_groups", "retry_group_oom",
-            "refiner_residency", "cuda_graph", "step_cache",
+            "refiner_residency", "cuda_graph", "step_cache", "prefix_noise_aug",
         ])
         self.assertEqual(_input_default(adv_map["native_sampler"]), "euler")
         self.assertEqual(_input_default(adv_map["window_count"]), "match_inputs")
@@ -258,6 +258,7 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
         self.assertEqual(_input_default(adv_map["refiner_residency"]), "auto")
         self.assertEqual(_input_default(adv_map["cuda_graph"]), "off")
         self.assertEqual(_input_default(adv_map["step_cache"]), "off")
+        self.assertEqual(_input_default(adv_map["prefix_noise_aug"]), 0.0)
         self.assertTrue(adv_map["negative_prompt"].kwargs.get("force_input"))
         self.assertTrue(adv_map["negative_prompt"].kwargs.get("optional"))
 
@@ -358,6 +359,32 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "one native window"):
             options(plan, "on")
 
+    def test_decode_guard_stops_before_long_sampling(self):
+        import tempfile
+        from unittest.mock import MagicMock
+        n = self.node
+        b = n.backend
+        plan = n.sampling.plan_windows(n.sampling.Workload(928, 1664, 260, file_output=True),
+                                       1, (32000, 16000), ram_reserve=4085)
+        for phase, free in [("before worker", [4720]), ("sampling start", [16000, 4720]),
+                            ("first step", [16000, 9000, 4720])]:
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                events = [{'phase': 'sample', 'total': 25}, {'phase': 'step', 'index': 0, 'total': 25}]
+                (root / "events.ndjson").write_text("".join(json.dumps(e) + "\n" for e in events))
+                proc = MagicMock()
+                proc.poll.return_value = None
+                with (patch.object(b.system_memory, "virtual_memory_available", create=True,
+                                   side_effect=[x << 20 for x in free]),
+                      patch.object(b, "model_management"), patch.object(b, "utils"),
+                      patch.object(b.subprocess, "Popen", return_value=proc) as launch,
+                      patch.object(b, "_stop") as stop, self.assertRaisesRegex(RuntimeError, phase)):
+                    b.run_worker(root, MagicMock(), {"preview_frames": 0}, plan, lambda e: None)
+                if phase == "before worker":
+                    launch.assert_not_called()
+                else:
+                    stop.assert_called_once_with(proc)
+
     def test_controlnet_and_spectral_worker_arguments_and_legacy_fallback(self):
         n = self.node
         engine = types.SimpleNamespace(version="0.5.26", root=ROOT, library="libtela")
@@ -422,11 +449,12 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
         import tempfile
 
         n = self.node
-        engine = types.SimpleNamespace(version="0.5.26", root=ROOT, library="libtela")
+        engine = types.SimpleNamespace(version="0.6.1", root=ROOT, library="libtela")
         resources = dict(version=engine.version, vram_mib=24000, ram_mib=64000, has_image_tools=True)
         hidden = types.SimpleNamespace(unique_id="1", dynprompt=None)
         windows = [("test", 90, 22, "inherit", "inherit", [], [], "2", [], "")]
         liteca_adv = n.TelaAdvancedOptions.execute(step_cache="liteca").args[0]
+        aug_adv = n.TelaAdvancedOptions.execute(prefix_noise_aug=0.08).args[0]
 
         with (patch.object(n.TelaH3Sampler, "hidden", hidden, create=True),
               patch.object(n, "model_management", InterruptProcessingException=InterruptedError),
@@ -438,11 +466,28 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
               patch.object(n.runtime, "ensure", return_value=(engine, resources)),
               patch.object(n.backend, "run_worker", return_value={"phase": "done"}) as worker,
               patch.object(n.backend, "outputs", return_value=(None, None, None))):
-            # Active LiteCa on 25-step euler passes step-cache=liteca.
+            # Active LiteCa on 25-step euler passes step-cache=liteca even on 0.6.1 (cross-minor version).
             summary = n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25,
                                               advanced_options=liteca_adv).args[-1]
             self.assertEqual(summary["step_cache"], "liteca")
             self.assertIn("step-cache=liteca", worker.call_args.args[2]["options"])
+
+            # Tela 0.6.0+ prefix-noise-aug passes through and is rejected on Video Dub or < 0.6.0.
+            aug_summary = n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25,
+                                                  advanced_options=aug_adv).args[-1]
+            self.assertAlmostEqual(aug_summary["prefix_noise_aug"], 0.08)
+            self.assertIn("prefix-noise-aug=0.08", worker.call_args.args[2]["options"])
+            with self.assertRaisesRegex(ValueError, "Tela Video Dub"):
+                n.TelaVideoDub.execute(
+                    video=object(), prompt="rain", checkpoint="a.safetensors",
+                    text_encoder="b.safetensors", video_vae="c.safetensors", audio_vae="d.safetensors",
+                    advanced_options=aug_adv,
+                )
+            engine.version = resources["version"] = "0.5.26"
+            with self.assertRaisesRegex(ValueError, "0.6.0"):
+                n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25,
+                                        advanced_options=aug_adv)
+            engine.version = resources["version"] = "0.6.1"
 
             # Soft bypasses emit a warning and omit step-cache=liteca.
             low_step = n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 8,
@@ -483,6 +528,62 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "0.5.24"):
                 n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25,
                                         advanced_options=liteca_adv)
+
+        # _quantization_metadata checkpoints require Tela 0.6.0+.
+        with (patch.object(n.TelaH3Sampler, "hidden", hidden, create=True),
+              patch.object(n, "model_management", InterruptProcessingException=InterruptedError),
+              patch.object(n.system_memory, "virtual_memory_available", return_value=64000 << 20, create=True),
+              patch.object(n.folder_paths, "get_temp_directory", return_value=ROOT, create=True),
+              patch.object(n.backend, "model_path", return_value=Path(__file__)),
+              patch.object(n.headers, "inspect", return_value=dict(
+                  capability=None, blocked=0, repairable=0, uses_quantization_metadata=True)),
+              patch.object(n.backend, "cuda_device", return_value=0),
+              patch.object(n.runtime, "ensure", return_value=(engine, resources)),
+              patch.object(n.backend, "run_worker", return_value={"phase": "done"}),
+              patch.object(n.backend, "outputs", return_value=(None, None, None))):
+            engine.version = resources["version"] = "0.5.26"
+            with self.assertRaisesRegex(ValueError, "0.6.0"):
+                n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25)
+            engine.version = resources["version"] = "0.6.1"
+            n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25)
+
+        # Grouped extend selects lossless latent extend on 0.6.0+ and falls back on 0.5.26.
+        video_adv = n.TelaAdvancedOptions.execute(output_mode="video").args[0]
+        grouped_windows = [
+            ("beat 1", 90, 39, "pin", "match_inputs", [], [], "2", [], ""),
+            ("beat 2", 0, 0, "inherit", "inherit", [], [], "3", [], ""),
+            ("beat 3", 0, 0, "inherit", "inherit", [], [], "4", [], ""),
+        ]
+        with (patch.object(n.TelaH3Sampler, "hidden", hidden, create=True),
+              patch.object(n, "model_management", InterruptProcessingException=InterruptedError,
+                           throw_exception_if_processing_interrupted=lambda: None),
+              patch.object(n.system_memory, "virtual_memory_available", return_value=64000 << 20, create=True),
+              patch.object(n.folder_paths, "get_temp_directory", return_value=ROOT, create=True),
+              patch.object(n.backend, "model_path", return_value=Path(__file__)),
+              patch.object(n.headers, "inspect", return_value=dict(capability=None, blocked=0, repairable=0)),
+              patch.object(n.backend, "cuda_device", return_value=0),
+              patch.object(n.runtime, "ensure", return_value=(engine, resources)),
+              patch.object(n.video_io, "check_tools"),
+              patch.object(n.video_io, "check_volumes", return_value=[]),
+              patch.object(n.video_io, "render_groups", return_value=({"phase": "done", "groups": 2}, None)) as render_groups,
+              patch.object(n.backend, "file_outputs", return_value=((None, None, None), None)),
+              patch.dict(sys.modules, {"comfy_api.latest": types.SimpleNamespace(
+                  io=sys.modules["comfy_api.latest"].io,
+                  ComfyExtension=sys.modules["comfy_api.latest"].ComfyExtension,
+                  InputImpl=types.SimpleNamespace(VideoFromFile=object),
+              )})):
+            engine.version = resources["version"] = "0.6.1"
+            n.TelaH3Sampler.execute("", "", "", "", 960, 544, grouped_windows, 42, 25,
+                                    execution_mode="grouped", group_size=2, continuation="extend",
+                                    advanced_options=video_adv)
+            self.assertTrue(render_groups.call_args.kwargs["extend_latent"])
+
+            engine.version = resources["version"] = "0.5.26"
+            n.TelaH3Sampler.execute("", "", "", "", 960, 544, grouped_windows, 42, 25,
+                                    execution_mode="grouped", group_size=2, continuation="extend",
+                                    advanced_options=video_adv)
+            self.assertFalse(render_groups.call_args.kwargs["extend_latent"])
+            engine.version = resources["version"] = "0.6.1"
 
         # Engine log parser surfaces liteca_disable warnings.
         with tempfile.TemporaryDirectory() as tmp:

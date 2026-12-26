@@ -717,7 +717,7 @@ def run_group(workdir, engine, settings, plan, report, *, retry, reserve, **prev
     fresh = workdir / "retry"
     fresh.mkdir()
     result = run_worker(fresh, engine, dict(settings, options=options, preview_frames=0), plan, report, **preview)
-    for name in ("clip.mp4", "audio.npy", "anchor.png", "overlap.npy", "extend.mkv", "latent.safetensors"):
+    for name in ("clip.mp4", "audio.npy", "anchor.png", "overlap.npy", "extend.mkv", "extend.safetensors", "latent.safetensors"):
         target = workdir / name
         if (fresh / name).exists():
             (fresh / name).replace(target)
@@ -735,6 +735,8 @@ def _encode_preview_file(previewer, path):
 
 
 def run_worker(directory, runtime, job, plan, report, preview_max_resolution=1024, preview_jpeg_quality=80):
+    if plan is not None:
+        plan.check_decode_ram(system_memory.virtual_memory_available() // 1048576, "before worker")
     config = directory / "job.json"
     config.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
     log_path = directory / "tela.log"
@@ -768,6 +770,7 @@ def run_worker(directory, runtime, job, plan, report, preview_max_resolution=102
     free_min = {}
     stage_free = {}
     stage = "load"
+    checked_sample = checked_step = False
     bar = utils.ProgressBar(1)
     try:
         process_settings = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
@@ -807,6 +810,16 @@ def run_worker(directory, runtime, job, plan, report, preview_max_resolution=102
                         preview_future = None
                     for event in _events(events):
                         phase = event["phase"]
+                        # Native model residency is unknown at planning time. Recheck
+                        # at sampling start and once lazy loading has run. Never
+                        # interrupt a completed render or later windows for this.
+                        if plan is not None and not exited and not checked_step:
+                            if phase == "sample" and not checked_sample:
+                                checked_sample = True
+                                plan.check_decode_ram(system_memory.virtual_memory_available() // 1048576, "sampling start")
+                            elif phase == "step" and event["total"] > 1:
+                                checked_step = True
+                                plan.check_decode_ram(system_memory.virtual_memory_available() // 1048576, "first step")
                         if phase in ("encode", "sample", "decode", "output", "calibrate"):
                             stage = phase
                         if startup_ms is None:

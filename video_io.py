@@ -280,7 +280,7 @@ def clear_incomplete(directory):
     with locked_job(directory):
         for path in directory.iterdir():
             if re.fullmatch(r"(?:clip-\d+\.(?:mp4|tmp)|sound-\d+\.(?:pcm|tmp)|anchor-\d+\.(?:png|tmp)"
-                            r"|overlap-\d+\.(?:npy|tmp)|extend-\d+\.(?:mkv|tmp)|latent-\d+\.(?:safetensors|tmp)"
+                            r"|overlap-\d+\.(?:npy|tmp)|extend-\d+\.(?:mkv|safetensors|tmp)|latent-\d+\.(?:safetensors|tmp)"
                             r"|manifest\.(?:json|tmp)|segments\.txt)", path.name):
                 path.unlink()
 
@@ -352,11 +352,12 @@ def archive_render(dest, video, groups, files, entries, job, continuation, inter
 
 def render_groups(groups, job, parts, directory, target, render, interrupt, *, resume_root=None,
                   signature=None, generated_audio=False, fixed_audio=None, continuation="independent",
-                  archive_dir=None, extend_audio_lock=None):
+                  archive_dir=None, extend_audio_lock=None, extend_latent=False):
     """Render in fresh worker directories; keep only validated artifacts between groups."""
     anchor = continuation == "anchor"
     overlap = continuation == "overlap_video"
     extend = continuation == "extend"
+    use_extend_latent = bool(extend and extend_latent)
     allow_extend_audio = generated_audio if extend_audio_lock is None else bool(extend_audio_lock)
     latent_index = 2 if generated_audio else 1
     with workspace(directory, resume_root, signature) as store:
@@ -370,6 +371,7 @@ def render_groups(groups, job, parts, directory, target, render, interrupt, *, r
             if (anchor or overlap or extend) and index + 1 < len(groups):
                 name = (f"anchor-{index}.png" if anchor
                         else f"overlap-{index}.npy" if overlap
+                        else f"extend-{index}.safetensors" if use_extend_latent
                         else f"extend-{index}.mkv")
                 files.append(store / name)
             records.append(files)
@@ -393,6 +395,7 @@ def render_groups(groups, job, parts, directory, target, render, interrupt, *, r
                     settings["overlap_index"] = next_offset
                 else:
                     settings["extend_index"] = next_offset
+                    settings["extend_latent"] = use_extend_latent
                     settings["extend_audio"] = bool(allow_extend_audio and extend_audio_aligned(groups[index + 1].skip))
             if index and anchor:
                 settings["options"] = [*job["options"], f"first-frame={records[index - 1][-1]}"]
@@ -400,7 +403,10 @@ def render_groups(groups, job, parts, directory, target, render, interrupt, *, r
                 settings["overlap_file"] = str(records[index - 1][-1])
             if index and extend:
                 lock_audio = bool(allow_extend_audio and extend_audio_aligned(group.skip))
-                settings["extend_option"] = f"extend={records[index - 1][-1]}:{group.skip}" + ("" if lock_audio else ":no-audio")
+                tail = ":tail" if use_extend_latent else ""
+                settings["extend_option"] = (
+                    f"extend={records[index - 1][-1]}:{group.skip}{tail}" + ("" if lock_audio else ":no-audio")
+                )
             with tempfile.TemporaryDirectory(dir=directory) as name:
                 work = Path(name)
                 result = render(index, work, settings, prompts)
@@ -425,7 +431,7 @@ def render_groups(groups, job, parts, directory, target, render, interrupt, *, r
                 if settings.get("overlap_index") is not None:
                     sources.append(work / "overlap.npy")
                 if settings.get("extend_index") is not None:
-                    sources.append(work / "extend.mkv")
+                    sources.append(work / ("extend.safetensors" if use_extend_latent else "extend.mkv"))
                 for src, dst in zip(sources, records[index], strict=True):
                     # The persistent cache and ComfyUI temp may be on different volumes.
                     pending = dst.with_suffix(".tmp")

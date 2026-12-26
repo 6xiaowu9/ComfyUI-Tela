@@ -22,20 +22,22 @@ from urllib.request import Request, urlopen
 import zipfile
 
 
-VERSION = "0.5.26"
+VERSION = "0.6.1"
 ABI = 5
+MIN_VERSION = (0, 5, 5)
+MAX_VERSION_EXCLUSIVE = (0, 7, 0)
 MIN_PATCH = 5
 ROOT = Path(__file__).resolve().parent
 WORKER = ROOT / "native_worker.py"
 INSTALL_DIR = ROOT / ".runtime"
 CONFIG_PATH = INSTALL_DIR / "config.json"
 RELEASES = {
-    "linux": ("tela-linux-x86_64-cu128.tar.gz", "45df100348c17cee1694fc9aae578643d15cd3c862dc28ba13f40101ecb194cb"),
-    "win32": ("tela-windows-x86_64-cu128.zip", "f951161e9a1dea9ba27caf9b4a82908fda457a89844a6ff51af9736aeae5a25b"),
+    "linux": ("tela-linux-x86_64-cu128.tar.gz", "265fb60569fff1948731a032e005fd6744498f740cf517f0d237d2cab4b0be03"),
+    "win32": ("tela-windows-x86_64-cu128.zip", "03174e30bbf4fbf157ab88ae984ef118a860dedfffa8f027107a8287f8ef5776"),
 }
 RELEASES_CU134 = {
-    "linux": ("tela-linux-x86_64-cu134.tar.gz", "72379e49013b21d967f68a9345c20fce5f6837e4ef264fb8cfe7caaa52f07195"),
-    "win32": ("tela-windows-x86_64-cu134.zip", "2c7bd3c4231fe8b67dcc29606f2ab6118b900084d6b5ede31d9263126f03fd8e"),
+    "linux": ("tela-linux-x86_64-cu134.tar.gz", "f98abb5fc3c8865473b71198e2b5e3337b21c600a2b50ee260498bc363d81b42"),
+    "win32": ("tela-windows-x86_64-cu134.zip", "eaf963b01386ad2d49f3e07035a7bedd369d617e4195a7fb362415fee385b076"),
 }
 VALID_CUDA_VARIANTS = ("cu128", "cu134")
 _DOWNLOAD_LOCK = Lock()
@@ -353,8 +355,8 @@ def has_catalog():
 
 
 def installed_versions():
-    return [folder.name[1:] for folder in INSTALL_DIR.glob("v0.5.*")
-            if _supported_patch(folder.name[1:]) is not None and (folder / "bin" / _exe_name()).is_file()]
+    return [folder.name[1:] for folder in INSTALL_DIR.glob("v*")
+            if supported_version(folder.name[1:]) is not None and (folder / "bin" / _exe_name()).is_file()]
 
 
 def installed_variants():
@@ -374,8 +376,8 @@ def engine_versions(refresh=False, variant=None):
     _platform()
     cuda = cuda_info(variant)
     asset, _ = _release_asset(variant=cuda["variant"])
-    available = [v for v, files in releases.items() if _supported_patch(v) is not None and asset in files]
-    return {"latest": latest, "warning": warning, "available": sorted(available, key=_supported_patch, reverse=True),
+    available = [v for v, files in releases.items() if supported_version(v) is not None and asset in files]
+    return {"latest": latest, "warning": warning, "available": sorted(available, key=supported_version, reverse=True),
             "asset": asset, "cuda": cuda}
 
 
@@ -388,7 +390,7 @@ def _variant_from_asset(name):
 
 def select_version(version, device, variant=None):
     _platform()
-    if not isinstance(version, str) or _supported_patch(version) is None:
+    if not isinstance(version, str) or supported_version(version) is None:
         raise ValueError("Unsupported Tela version.")
     if os.environ.get("TELA_EXECUTABLE"):
         raise RuntimeError("Unset TELA_EXECUTABLE on the server to switch versions.")
@@ -435,8 +437,8 @@ def _save_selection(engine, *, variant=None):
 
 
 def update_available(version):
-    current = _supported_patch(version)
-    target = _supported_patch(VERSION)
+    current = supported_version(version)
+    target = supported_version(VERSION)
     if current is None or target is None or current >= target:
         return False
     return not os.environ.get("TELA_EXECUTABLE") and not get_custom_executable()
@@ -463,13 +465,25 @@ def _signature(path):
     return stat.st_size, stat.st_mtime_ns, stat.st_ino
 
 
-def _supported_patch(version):
-    match = re.fullmatch(r"0\.5\.(0|[1-9][0-9]*)", version)
-    if match:
-        patch = int(match[1])
-        if patch >= MIN_PATCH:
-            return patch
+def parse_version(version):
+    if not isinstance(version, str):
+        return None
+    match = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version)
+    if not match:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
+def supported_version(version):
+    parsed = parse_version(version)
+    if parsed is not None and MIN_VERSION <= parsed < MAX_VERSION_EXCLUSIVE:
+        return parsed
     return None
+
+
+def version_at_least(version, minimum):
+    parsed = supported_version(version) if isinstance(version, str) else version
+    return parsed is not None and parsed >= minimum
 
 
 @lru_cache(maxsize=12)
@@ -480,8 +494,12 @@ def _validate(executable, library, _executable_sig, _library_sig, _search_path):
     if result.returncode or not identity:
         raise RuntimeError("The executable did not report a valid Tela version.")
     version, abi = identity.groups()
-    if _supported_patch(version) is None or int(abi) != ABI:
-        raise RuntimeError(f"Found Tela {version} (ABI {abi}); use a stable Tela version >=0.5.{MIN_PATCH}, <0.6.0 with ABI {ABI}.")
+    if supported_version(version) is None or int(abi) != ABI:
+        min_ver = ".".join(map(str, MIN_VERSION))
+        max_ver = ".".join(map(str, MAX_VERSION_EXCLUSIVE))
+        raise RuntimeError(
+            f"Found Tela {version} (ABI {abi}); use a stable Tela version >={min_ver}, <{max_ver} with ABI {ABI}."
+        )
     token_dir = candidate.root / "assets" / "qwen2-tokenizer"
     if not all((token_dir / name).is_file() for name in ("vocab.json", "merges.txt")):
         raise RuntimeError("Tela's bundled Qwen tokenizer is missing.")
@@ -548,7 +566,7 @@ def _archive_identity(archive):
     names = {table[sys.platform][0] for table in (RELEASES, RELEASES_CU134) if sys.platform in table}
     # Use the same verified release metadata as the version picker, even offline.
     for version, files in {**_catalog[2], **_PINNED}.items():
-        if _supported_patch(version) is None:
+        if supported_version(version) is None:
             continue
         for name in names:
             if files.get(name) == checksum:
@@ -673,7 +691,7 @@ def discover():
         except (OSError, RuntimeError) as error:
             failures.append(f"Custom engine path is invalid ({custom}): {error}")
     candidates = [INSTALL_DIR / f"v{version}" / "bin" / _exe_name()
-                  for version in sorted(installed_versions(), key=_supported_patch, reverse=True)]
+                  for version in sorted(installed_versions(), key=supported_version, reverse=True)]
     on_path = shutil.which(_exe_name())
     if on_path:
         candidates.append(Path(on_path))
@@ -710,6 +728,7 @@ def doctor(runtime, device):
                 "Switch CUDA variant (cu128/cu134) or use a matching build."
             )
         vram, ram = int(gpu["vram_free_mb"]), int(host["ram_avail_mb"])
+        ram_total = int(host.get("ram_total_mb") or 0)
         total = int(gpu.get("vram_total_mb", vram))
         if vram <= 0 or ram <= 0:
             raise RuntimeError("Tela did not report available CUDA VRAM and system RAM.")
@@ -717,6 +736,7 @@ def doctor(runtime, device):
         raise RuntimeError("Tela did not return a valid JSON CUDA/RAM diagnostic.") from error
     return {"version": runtime.version, "abi": ABI, "gpu": gpu.get("name", "NVIDIA CUDA"),
             "device": device, "vram_mib": vram, "vram_total_mib": total, "ram_mib": ram,
+            "ram_total_mib": ram_total,
             "executable": str(runtime.executable), "custom_path": get_custom_executable(),
             "install_dir": str(INSTALL_DIR), "target_version": VERSION,
             "update_available": update_available(runtime.version),

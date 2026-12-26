@@ -308,6 +308,9 @@ function showPlan(panel, plan, engine) {
     panel.windows.hidden = false;
     panel.windowSummary.textContent = `Tela ${engine ?? ""} · ${plan.windows.length} window(s) · ${plan.blend} blend`;
     panel.resources.textContent = `VRAM ${gb(plan.gpu_mib)} GB estimated / ${gb(plan.vram_cap_mib)} GB cap (${gb(plan.available_vram_mib)} GB free)\nRAM ${gb(plan.ram_mib)} GB estimated / ${gb(plan.host_cap_mib)} GB available after reserve`;
+    if (plan.decode_rgb_mib != null) {
+        panel.resources.textContent += `\nRAM reserve ${gb(plan.ram_reserve_mib)} GiB · decoded RGB ${gb(plan.decode_rgb_mib)} GiB (included)`;
+    }
     if (plan.stages_mib) {
         const stages = Object.entries(plan.stages_mib).map(([name, size]) => `${name} ${gb(size)}`);
         panel.resources.textContent += `\nPeak group RAM (GiB) · ${stages.join(" / ")}\nDisk estimate · ${gb(plan.disk_mib)} GiB`;
@@ -1419,6 +1422,7 @@ function formatModeBadge(info) {
     if (info.controlnet) extras.push("ControlNet");
     if (info.spectral) extras.push(String(info.spectral).startsWith("speed") ? "Spectral (speed)" : "Spectral");
     if (info.step_cache && info.step_cache !== "off") extras.push(info.step_cache === "liteca" ? "LiteCa" : info.step_cache);
+    if (info.prefix_noise_aug > 0) extras.push(`Prefix Aug ${info.prefix_noise_aug}`);
     if (info.guidance) extras.push("Guidance");
     if (info.slg) extras.push("SLG");
     const parts = [info.mode + (extras.length ? ` + ${extras.join(" + ")}` : "")];
@@ -3316,6 +3320,7 @@ function attachModelInspector(node) {
         const badges = [];
         if (report.capability) badges.push(report.capability);
         if (report.unpruned_adaln) badges.push("Unpruned AdaLN (0.5.21+)");
+        if (report.uses_quantization_metadata) badges.push("_quantization_metadata (0.6.0+)");
         capBadge.hidden = !badges.length;
         if (badges.length) capBadge.textContent = badges.join(" · ");
         findings.replaceChildren();
@@ -3323,9 +3328,14 @@ function attachModelInspector(node) {
             statusBadge.textContent = "Clean";
             statusBadge.className = "tela-badge ok";
             msg.className = "tela-tool-msg";
-            msg.textContent = report.unpruned_adaln
-                ? "All .comfy_quant markers are compatible with Tela. Unpruned Comfy-Org AdaLN weights load on Tela 0.5.21+ (ControlNet still requires a pruned checkpoint)."
-                : "All .comfy_quant markers are compatible with Tela.";
+            const notes = ["All quantization markers are compatible with Tela."];
+            if (report.unpruned_adaln) {
+                notes.push("Unpruned Comfy-Org AdaLN weights load on Tela 0.5.21+ (ControlNet still requires a pruned checkpoint).");
+            }
+            if (report.uses_quantization_metadata) {
+                notes.push("_quantization_metadata fallback requires Tela 0.6.0+.");
+            }
+            msg.textContent = notes.join(" ");
             findings.hidden = true;
         } else {
             const tone = report.blocked ? "err" : "warn";

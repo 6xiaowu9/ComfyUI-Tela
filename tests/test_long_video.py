@@ -23,6 +23,20 @@ def grouped(count, size, width=64, height=32, **settings):
 
 
 class PlannerTests(unittest.TestCase):
+    def test_native_decode_reserve_and_live_headroom(self):
+        for total, expected in [(0, 0), (1024, 256), (3072, 512), (16384, 2048),
+                                (32676, 4085), (65536, 4096)]:
+            self.assertEqual(sampling.host_reserve_mib(total), expected)
+        work = sampling.Workload(928, 1664, 260, file_output=True)
+        reserve = sampling.host_reserve_mib(32676)
+        with self.assertRaisesRegex(ValueError, "4085 MiB reserved"):
+            sampling.plan_windows(work, 1, (32000, 4720), ram_reserve=reserve)
+        plan = sampling.plan_windows(work, 1, (32000, 16000), ram_reserve=reserve)
+        self.assertEqual(plan.decode_rgb_mib, 1149)
+        plan.check_decode_ram(5234, "sample")
+        with self.assertRaisesRegex(RuntimeError, "Short by 514 MiB"):
+            plan.check_decode_ram(4720, "sample")
+
     def test_global_grid_and_tail(self):
         for count in (24, 25, 60):
             groups = grouped(count, 6)

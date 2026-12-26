@@ -176,7 +176,8 @@
         true,
         "auto",
         "auto",
-        "off"
+        "off",
+        0.0
       ]
     },
     {

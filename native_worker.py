@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import struct
 import sys
 import time
 
@@ -251,6 +252,29 @@ def _write_dub_outputs(directory, output, np):
     return output.audio_rate, int(output.width), int(output.height), int(output.frame_count)
 
 
+def _save_av_latent(path, tensors, metadata):
+    try:
+        from safetensors.numpy import save_file
+    except ModuleNotFoundError:
+        header = {"__metadata__": dict(metadata)}
+        chunks = []
+        offset = 0
+        for name, array in tensors.items():
+            raw = array.astype("<f4", copy=False).tobytes(order="C")
+            header[name] = {"dtype": "F32", "shape": list(array.shape), "data_offsets": [offset, offset + len(raw)]}
+            chunks.append(raw)
+            offset += len(raw)
+        encoded = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        encoded += b" " * (-len(encoded) % 8)
+        with Path(path).open("wb") as output:
+            output.write(struct.pack("<Q", len(encoded)))
+            output.write(encoded)
+            for chunk in chunks:
+                output.write(chunk)
+    else:
+        save_file(tensors, str(path), metadata=metadata)
+
+
 def _write_outputs(directory, job, output, np, audio_latent=None):
     shape = (24, (job["frames"] - 5) // 17 * 5 + 2, job["height"] // 16, job["width"] // 16)
     if ((output.width, output.height, output.frame_count) != (job["width"], job["height"], job["frames"])
@@ -275,12 +299,11 @@ def _write_outputs(directory, job, output, np, audio_latent=None):
     if job.get("return_latent", True):
         np.save(directory / "latent.npy", latent, allow_pickle=False)
     if job.get("archive_latents"):
-        from safetensors.numpy import save_file
         tensors = {"video": latent}
         if audio_latent is not None:
             tensors["audio"] = audio_latent
-        save_file(tensors, str(directory / "latent.safetensors"),
-                  metadata={"format": "tela_av_latent_v1", "family": "h3"})
+        _save_av_latent(directory / "latent.safetensors", tensors,
+                        {"format": "tela_av_latent_v1", "family": "h3"})
     rate = 32000
     audio_array = None
     if output.audio and output.audio_samples > 0 and output.audio_rate > 0:
@@ -288,18 +311,34 @@ def _write_outputs(directory, job, output, np, audio_latent=None):
         np.save(directory / "audio.npy", audio_array, allow_pickle=False)
         rate = output.audio_rate
     if job.get("file_output") and job.get("extend_index") is not None:
-        if __package__:
-            from .video_io import encode_extend_clip
-        else:
-            from video_io import encode_extend_clip
         start_idx = int(job["extend_index"])
-        ext_frames = frames[start_idx:]
-        ext_audio = None
-        if job.get("extend_audio") and audio_array is not None:
-            sample_start = round(start_idx * rate / 24)
-            sample_count = round(len(ext_frames) * rate / 24)
-            ext_audio = (audio_array[sample_start:sample_start + sample_count], int(rate))
-        encode_extend_clip(directory / "extend.mkv", ext_frames, ext_audio)
+        ext_frame_count = job["frames"] - start_idx
+        if job.get("extend_latent"):
+            if ext_frame_count < 5 or (ext_frame_count - 5) % 17 != 0:
+                raise ValueError(f"Extend latent requires 5+17k frames, got {ext_frame_count}.")
+            slice_t = (ext_frame_count - 5) // 17 * 5 + 2
+            start_t = shape[1] - slice_t
+            if start_t < 0 or start_t % 5 != 0:
+                raise ValueError("Extend latent slice is not on an H3 phase-0 boundary.")
+            tensors = {"video": np.ascontiguousarray(latent[:, start_t:, :, :], dtype=np.float32)}
+            if job.get("extend_audio") and audio_latent is not None:
+                want_ticks = (ext_frame_count // 3) * 5
+                if audio_latent.shape[2] >= want_ticks > 0:
+                    tensors["audio"] = np.ascontiguousarray(audio_latent[:, :, -want_ticks:], dtype=np.float32)
+            _save_av_latent(directory / "extend.safetensors", tensors,
+                            {"format": "tela_av_latent_v1", "family": "h3"})
+        else:
+            if __package__:
+                from .video_io import encode_extend_clip
+            else:
+                from video_io import encode_extend_clip
+            ext_frames = frames[start_idx:]
+            ext_audio = None
+            if job.get("extend_audio") and audio_array is not None:
+                sample_start = round(start_idx * rate / 24)
+                sample_count = round(len(ext_frames) * rate / 24)
+                ext_audio = (audio_array[sample_start:sample_start + sample_count], int(rate))
+            encode_extend_clip(directory / "extend.mkv", ext_frames, ext_audio)
     return rate
 
 
@@ -520,7 +559,8 @@ def render(directory, job, api):
                       "frames": out_frames, "completed": len(native_times), "step_ms": native_times,
                       "timings_match": timings_match, "peak_mib": round(result.peak_bytes / 1048576)})
             else:
-                audio_latent = _audio_latent(api, engine, np) if job.get("archive_latents") else None
+                need_audio_latent = bool(job.get("archive_latents") or (job.get("extend_latent") and job.get("extend_audio")))
+                audio_latent = _audio_latent(api, engine, np) if need_audio_latent else None
                 rate = _write_outputs(directory, job, result, np, audio_latent)
                 emit({"phase": "done", "open_ms": open_ms, "audio_rate": rate, "completed": len(native_times),
                       "step_ms": native_times, "timings_match": timings_match,

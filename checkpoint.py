@@ -116,8 +116,44 @@ def _convrot(value):
     return value.get("convrot", params.get("convrot")) is True and type(group) is int and group == 256
 
 
+_QUANT_METADATA_KEY = "_quantization_metadata"
+_MODEL_PREFIXES = ("model.diffusion_model.", "diffusion_model.")
+
+
+def _parse_quant_metadata(metadata):
+    raw = metadata.get(_QUANT_METADATA_KEY)
+    if raw is None:
+        return None, None
+    try:
+        parsed = json.loads(raw, object_pairs_hook=_unique_keys)
+    except (ValueError, TypeError):
+        return None, "Malformed _quantization_metadata JSON."
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("layers"), dict):
+        return None, "Malformed _quantization_metadata: expected a JSON object with a 'layers' map."
+    return parsed["layers"], None
+
+
+def _lookup_quant_metadata(layers, stem):
+    if stem in layers:
+        return layers[stem], True
+    bare = stem
+    for prefix in _MODEL_PREFIXES:
+        if stem.startswith(prefix):
+            bare = stem[len(prefix):]
+            if bare in layers:
+                return layers[bare], True
+            break
+    for prefix in _MODEL_PREFIXES:
+        candidate = prefix + bare
+        if candidate != stem and candidate in layers:
+            return layers[candidate], True
+    return None, False
+
+
 def _scan(stream, header):
     tensors = header.tensors
+    meta_layers, meta_error = _parse_quant_metadata(header.metadata)
+    uses_quant_metadata = False
     names = {name for name in tensors if name.endswith(_MARKER)}
     for name, tensor in tensors.items():
         if name.endswith(".weight") and tensor["dtype"] == "I8" and _LINEAR.search(name[:-7]):
@@ -138,7 +174,23 @@ def _scan(stream, header):
             continue
         reason = ""
         if marker is None:
-            reason = "Missing quantization marker; ConvRot cannot be inferred from the weight shape."
+            if meta_error is not None:
+                reason = meta_error
+            elif meta_layers is not None:
+                entry, found = _lookup_quant_metadata(meta_layers, stem)
+                if not found:
+                    reason = "Missing quantization marker; ConvRot cannot be inferred from the weight shape."
+                elif scale.get("dtype") != "F32" or scale.get("shape") != [weight["shape"][0], 1]:
+                    reason = "Expected an F32 [rows, 1] weight scale for Tela INT8 ConvRot."
+                elif not isinstance(entry, dict):
+                    reason = "Malformed _quantization_metadata layer entry."
+                elif _convrot(entry):
+                    uses_quant_metadata = True
+                    continue
+                else:
+                    reason = "Quantization semantics are not ConvRot-256 INT8 tensorwise."
+            else:
+                reason = "Missing quantization marker; ConvRot cannot be inferred from the weight shape."
         elif scale.get("dtype") != "F32" or scale.get("shape") != [weight["shape"][0], 1]:
             reason = "Expected an F32 [rows, 1] weight scale for Tela INT8 ConvRot."
         else:
@@ -164,18 +216,19 @@ def _scan(stream, header):
             "status": "blocked" if reason else "repairable",
             "reason": reason or "Equivalent ConvRot-256 metadata needs canonical encoding.",
         })
-    return findings, replacements
+    return findings, replacements, uses_quant_metadata
 
 
 def inspect(path):
     with path.open("rb") as stream:
         header = read_header(stream)
-        findings, replacements = _scan(stream, header)
+        findings, replacements, uses_quant_metadata = _scan(stream, header)
         if _revision(os.fstat(stream.fileno())) != header.revision:
             raise ValueError("Checkpoint changed during inspection. Retry the check.")
     return {
         "capability": capability(header.metadata),
         "unpruned_adaln": is_unpruned_adaln(header.tensors),
+        "uses_quantization_metadata": uses_quant_metadata,
         "revision": header.revision,
         "findings": findings,
         "repairable": len(replacements),
@@ -245,7 +298,7 @@ def _repair(selection, expected_revision, overwrite):
             header = read_header(source)
             if header.revision != expected_revision:
                 raise ValueError("Checkpoint changed. Inspect it again before repairing.")
-            findings, replacements = _scan(source, header)
+            findings, replacements, _uses_quant_metadata = _scan(source, header)
             if not replacements:
                 raise ValueError("No automatically repairable quantization markers were found.")
             if shutil.disk_usage(destination.parent).free < os.fstat(source.fileno()).st_size:

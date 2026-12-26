@@ -47,7 +47,7 @@
 | VRAM Budget (GB) · `vram_limit_gb` | `0.0` | `0` 表示使用扣除预留后的可用显存；正值为本次渲染的显存上限（界面会自动按探测到的 GPU 总显存限制最大值）。 |
 | RAM Budget (GB) · `ram_budget_gb` | `0.0` | `0` 沿用 Tela 默认预算（含 `TELA_RAM_BUDGET`）；正值同时限制插件的 RAM 预估并传给引擎的 `ram-budget`（需 Tela 0.5.9+）。可通过本地环境变量 `TELA_SPILL_DIR` 指定权重溢写目录。 |
 | VRAM Reserve (GB) · `video_vram_reserve_gb` | `0.0` | 所有模式下从可用显存中扣除的安全预留。 |
-| RAM Reserve (GB) · `video_ram_reserve_gb` | `0.0` | 所有模式下从可用主机内存中扣除的安全预留。 |
+| RAM Reserve (GB) · `video_ram_reserve_gb` | `0.0` | H3 预检取用户设置与 Tela 自动预留中的较大值。引擎报告总内存时，32 GiB 机器默认预留约 4 GiB。 |
 | CFG · `cfg` | `1.0` | 引导强度（`1–100`）；大于 `1` 时必须连接非空 Negative Prompt，且仅支持单窗。 |
 | Negative Prompt · `negative_prompt` | — | 仅连线口的可选 `STRING` 输入（不显示文本框），`cfg > 1` 时必填非空文本。 |
 | Video Shift · `video_shift` | `12.0` | 视频流时间偏移（`0.1–40`）。 |
@@ -57,6 +57,7 @@
 | Refiner Residency · `refiner_residency` | `auto` | 需 Tela 0.5.21+。设为 `host` 将 H3 文本 refiner 与条件投影保留在约 1.5 GiB 系统内存中，为 `:branch` LoRA 腾出显存。 |
 | CUDA Graph · `cuda_graph` | `off` | 需 Tela 0.5.21+。可选静态形状 DiT CUDA Graph 捕获（`off`、`auto`（`<= 16,384` tokens）或 `on`）。 |
 | Step Cache · `step_cache` | `off` | 需 Tela 0.5.24+。零调参步间 DiT 缓存（`off` 或 `liteca`，在 10 步以上的确定性 ODE 采样 `euler`/`piflow`/`res_multistep`/`dpmpp_2m` 上可提速 1.7×–1.8×）。不可与 Spectral Tracing 或 ControlNet 共用；步数 `< 10`、随机/`res_2s` 采样器、SLG、`keyframe_until > 0`、局部 `audio_lock_window` 或多窗/分组模式下会自动旁路并在 Render Info 提示。 |
+| Prefix Noise Aug · `prefix_noise_aug` | `0.0` | 需 Tela 0.6.0+。对锁定的视频前缀帧（`--extend` 与 `--window-blend pin`/`warmup`）施加非对称流匹配加噪（`0.0–0.5`，常用 `0.05–0.10`），同时保持参考图与输出干净锁定；不可与 Tela Video Dub（`--dub`）共用。 |
 | Plato Key · `plato_key` | `(none)` | 需 Tela 0.5.19+。可选 Plato Key 投影 `.safetensors`（扫描 `models/plato_keys` 与 `models/text_encoders`），用于搭配更轻量的 Qwen3-VL 2B/4B/8B 文本编码器。 |
 | Keyframe Until · `keyframe_until` | `0.0` | `0` 全程保留关键帧；正值（`0–1`）在 sigma 低于阈值时释放关键帧，仅用于单窗。 |
 | Prompt-Only Refs · `prompt_only_refs` | `""` | 需 Tela 0.5.20+。逗号分隔的图像/视频参考名称、标签或槽位（如 `全局图像 1`、`<Video 1>`、`s0,g0`），仅送入提示词编码器并跳过 Video VAE 与 DiT 参考 token 行。不可用于音频参考及首尾帧/锚定图。 |
@@ -77,7 +78,7 @@
 | VRAM Reserve / RAM Reserve · `video_vram_reserve_gb` / `video_ram_reserve_gb` | 均默认 `0.0` GiB，所有模式生效（位于 **Tela Advanced Options**）。可用量扣除预留后，再取用户正预算与剩余可用量的较小值。连接 **Tela Render Info** 查看分阶段估算、窗口表及渲染期间约每 0.5 秒采样的整机最低可用量。采样可能遗漏瞬时峰值。 |
 | Execution Mode · `execution_mode` | 默认 `native`（位于 `Tela H3 Sampler`），仍在引擎内保留整段 RGB，单次上限 3609 帧。`grouped` 按组串行启动独立 Worker。每组内部沿用原生窗口融合，组间可能出现画面和声音跳变。 |
 | Windows Per Group · `group_size` | 默认上限 `6`（位于 `Tela H3 Sampler`），填 0 取预算内最大组。若单窗显存不足，降低分辨率或窗口长度。缩小组主要降低 RAM。 |
-| Group Continuation · `continuation` | 默认 `overlap_video`（位于 `Tela H3 Sampler`，`native` 模式下忽略）。`extend`（需 Tela 0.5.21+）将上一组末尾重叠区写为无损过渡片段（`extend-N.mkv`）并通过原生 `--extend` 在潜空间硬锁（重叠帧数为 `39+51k` 如 `39`/`90` 时同时锁定生成音频，且兼容 FL2VA/Ref2VA/Hybrid、不占参考视频配额）。`overlap_video` 将上一组重叠区的原始 RGB 作为下一组第一窗的视频参考，在 `grouped` 模式下需要显式连接多个 **Tela Window**、支持视频参考的模型及额外磁盘空间。`anchor` 从上一组截取下一组起点对应的 RGB 帧作为首帧，需要兼容首帧的模型。`independent` 每组独立生成。每组种子为输入种子加该组首窗的零基编号。接续不恢复原生采样状态。 |
+| Group Continuation · `continuation` | 默认 `overlap_video`（位于 `Tela H3 Sampler`，`native` 模式下忽略）。`extend`（需 Tela 0.5.21+）通过原生 `--extend` 在潜空间硬锁重叠区：在 Tela `0.6.0+` 上自动写入无损 `tela_av_latent_v1` 重叠潜空间（`extend-N.safetensors`，零 VAE 往返损耗），`0.5.21–0.5.26` 自动回退为无损 `extend-N.mkv` 过渡片段（重叠帧数为 `39+51k` 如 `39`/`90` 时同时锁定生成音频，且兼容 FL2VA/Ref2VA/Hybrid、不占参考视频配额）。`overlap_video` 将上一组重叠区的原始 RGB 作为下一组第一窗的视频参考，在 `grouped` 模式下需要显式连接多个 **Tela Window**、支持视频参考的模型及额外磁盘空间。`anchor` 从上一组截取下一组起点对应的 RGB 帧作为首帧，需要兼容首帧的模型。`independent` 每组独立生成。每组种子为输入种子加该组首窗的零基编号。接续不恢复原生采样状态。 |
 | Retry Group OOM · `retry_group_oom` | 默认开启，仅分组模式有效。识别到明确的 GPU 或主机内存分配失败后重新检查资源，允许关闭预览并收紧已有预算，只重试失败组一次。没有可调整的余量、资源不足或错误不明时停止。不会改动窗口、种子和分辨率。 |
 | Resume Groups · `resume_groups` | 默认关闭。开启后，中断时保留已验证的片段、原始音频和接续素材到 ComfyUI 用户目录的 `__tela/jobs`。使用固定种子、相同模型、参数和分组布局重新排队。损坏片段从该组重算，合并成功后删除中间媒体。放弃任务时可在插件目录运行 `python video_io.py --clear-incomplete /完整路径/__tela/jobs/任务哈希` 清理指定未完成任务，运行中的任务受锁保护。 |
 
@@ -237,7 +238,7 @@
 - **SwiGLU Quant**：`false`（`swiglu-quant=off`）会将量化 DiT 的 SwiGLU 激活先写为 BF16 再经独立 `linear::quantize()` 量化（仅 `dit=bf16` 完全不量化激活）。在 **INT8** 未挂 LoRA 或使用 `merge` 模式时保持 `false` 可改善皮肤与胶片颗粒细节；INT8 搭配默认 `branch` LoRA 时，引擎本身已自动降级为 `OFF(branch_lora)`；在无 LoRA 分支的 **INT4 / W4A8** 上融合与拆分路径按位一致，建议改回 `true` 以避免无收益降速；Blackwell **NVFP4** 恒走 `OFF(mode)`；Tela 0.5.19 以下必须开启 `true`。
 - **Spark Reblock Reuse**：仅在 Spark 稀疏注意力实际激活时生效（`attention` 为 `spark` 或 `auto` 选中 Spark，且达到 `min_rows = 12288`），`dense` 模式下无作用。20–32 步常规采样保持 `true`；4–8 步蒸馏模型（如 AnyFlow 2.0、pi-H3 1.5、Pika H3 Flex、Viggle Remake、LightX2V 8-step、FastH3 Omni）若出现运动闪烁、构图漂移或边缘偶发糊块，固定 seed 改 `false` 做 A/B 对比。
 - **Plato Key**：当 Qwen3-VL 文本编码器隐藏维度不等于 `5120`（2B / 4B / 8B）时必须提供维度匹配的投影文件。若显存/内存可容纳约 15 GB 文本编码器，优先使用量化版 32B 并保持 `(none)`（32B INT4/W4A8 为 14.73 GB，Blackwell 32B NVFP4-AWQ 为 15.69 GB，小于或接近 8B 的 15.04 GB 且无跨模型投影损失）；预算更紧时优先 4B（8.10 GB）或 2B（3.63 GB，最低可压至约 3 GB 显存预算）。Ref2VA 多模态场景建议选择含视觉投影（`weight_vision` 或 `vision_R`）及 `token0_sink` 的双模态 key。
-- **ControlNet**：默认 `strength = 1.0`、`start = 0.0`、`end = 1.0`（Tela 官方 20 步 Euler 深度图示例为 `1.5` / `0.0` / `0.75`）。分支按 `Video Shift` 在 `shift(1 - end) <= sigma_s <= shift(1 - start)` 的步数执行，建议先用 `start = 0.0`、`end = 0.7–0.8` 留出尾段给纯 DiT 精修纹理与光影；Depth / Pose 跟随偏弱可提到 `1.2–1.5`，Canny 边缘过硬可降至 `0.6–0.9` 并提前结束。接入前尽量将画幅与帧数对齐 `Width` / `Height`（引擎按 `fit_cover` 居中裁切，短视频定格末帧，单图贯穿全程）。INT8 v2（10 块）约增加 4.3 GB 权重显存及一个 `rows × 5376` BF16 缓冲，且控制块始终走 dense 注意力；资源吃紧可改用 v1（5 块）或调小 `end`。仅支持单窗 `native` 模式及 INT8 / BF16 视频 DiT。
+- **ControlNet**：默认 `strength = 1.0`、`start = 0.0`、`end = 1.0`（Tela 官方 20 步 Euler 深度图示例为 `1.5` / `0.0` / `0.75`）。分支按 `Video Shift` 在 `shift(1 - end) <= sigma_s <= shift(1 - start)` 的步数执行，建议先用 `start = 0.0`、`end = 0.7–0.8` 留出尾段给纯 DiT 精修纹理与光影；Depth / Pose 跟随偏弱可提到 `1.2–1.5`，Canny 边缘过硬可降至 `0.6–0.9` 并提前结束。接入前尽量将画幅与帧数对齐 `Width` / `Height`（引擎按 `fit_cover` 居中裁切，短视频定格末帧，单图贯穿全程）。INT8 v2（10 块）全量约占 4.3 GB 权重显存及一个 `rows × 5376` BF16 缓冲，且控制块始终走 dense 注意力；Tela 0.6.0+ 在显存紧张（8–24 GiB）时会自动通过独立 Ring 缓冲流式换入非常驻控制块（仅常驻约 58 MiB 头部），也可按需改用 v1（5 块）或调小 `end`。目前仍仅支持单窗 `native` 模式及 INT8 / BF16 视频 DiT。
 - **Dials**：需模型声明 `supports_dials` 且为 Tela 0.5.20+。单条建议用 `free` 模式从 `1.0` 起步同 seed 对比（经验上微调约 `0.3–0.8`、强风格约 `1.0–2.0`、反向抑制约 `-0.5` 到 `-1.5`）；多条叠加建议控制在 1–3 条，仅将最需稳住的主方向标为 `hold`（其余保持 `free`），避免全锁并用单行开关逐条排查串扰。
 - **Prompt-Only Refs**：默认留空，用于节省显存/算力并减轻像素照抄。适合填入色调氛围、布光/构图灵感、风格参考、次要道具或仅提供动作/概念语义的参考视频；不要填入需严格锁脸/服装的角色设定图、要求像素还原的产品/Logo 或需逐帧对齐的主驱动视频（音频参考、首尾帧及锚定关键帧均不可填入）。默认 `mentioned` 模式下仅需填写提示词已引用的条目；若 Ref2VA 仍容易整段复读 `<Video 1>`（常见于 `cfg = 1.0` 搭 6 步蒸馏 LoRA），建议同时改用六段式结构化提示词，避免过短单句。
 
@@ -268,6 +269,8 @@
 **Preview FPS**（默认 8）和 **Loop**（默认开启）控制播放。拖动画面滑块定位帧，通过采样步滑块或耗时图回看历史，点击 **LIVE** 返回最新一步。修改模型、帧数或图像设置后需重新执行采样器。缓存的最终 latent 不用于预览。没有兼容引擎、模型或原生帧时，节点提示原因，生成继续。断开预览节点即可关闭预览。
 
 ## Tela Render Info
+
+H3 的预估峰值已包含整段 RGB 解码缓冲区（宽 × 高 × 本组帧数 × 3 字节），即使只输出 Video 也需要这块内存。插件在启动工作进程前、收到采样开始事件以及多步采样的首步事件时，复查可用 RAM 能否容纳 RGB 和预留。检查失败会提前中止。瞬时内存压力可能触发保守中止，后续进程占用变化仍可能导致解码失败。
 
 当 Tela 0.5.22+ 检测到基础模型在低步数下未使用有效 LoRA，可能出现去噪不足或音量偏低时，Render Info 会显示引擎警告并写入 JSON 的 `warnings`。同一任务内相同提示只显示一次，采样参数保持不变。
 
