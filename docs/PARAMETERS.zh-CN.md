@@ -43,7 +43,7 @@
 | Latent Path · `latent_path` | `""` | 可选，填写历史 `manifest.json`、归档目录或 `.safetensors` 路径（相对 `output/` 或绝对路径），用于崩溃恢复或换参数重解。 |
 | Video VAE · `video_vae` | `(auto from latent)` | 默认自动沿用句柄 / `manifest.json` 记录的 Video VAE，也可在 `models/vae` 中手动覆盖。 |
 | Audio VAE · `audio_vae` | `(auto from latent)` | 默认在存在音频潜变量时自动沿用记录的 Audio VAE（存在外挂/覆盖音轨时自动跳过）。 |
-| Video VAE Precision · `vae_precision` | `int8` | 透传 `--quant vae-video-dec=<精度>`（`int8`、`int8:bf16`、`int4`、`fp16`）。 |
+| Video VAE Precision · `vae_precision` | `auto` | 自动识别 FP16 与 INT8 视频 VAE（`auto`），或显式指定 `--quant vae-video-dec=<精度>`（`int8`、`int8:bf16`、`int4`、`fp16`）。 |
 | Video Codec · `video_codec` | `auto` | 输出 H.264 编码器：`auto`（可用时优先 `h264_nvenc`）、`libx264` 或 `h264_nvenc`。 |
 | CRF · `crf` | `16` | 质量参数（`0–51`；`0` 为无损，`16` 为默认高质量）。 |
 | Pixel Format · `pix_fmt` | `yuv420p` | `yuv420p` 或 `yuv444p`。 |

@@ -43,7 +43,7 @@ Standalone streaming decoder node (`ComfyTelaLatentDecode`) under `Tela/H3` (req
 | Latent Path · `latent_path` | `""` | Optional path to `manifest.json`, bundle directory, or `.safetensors` (relative to `output/` or absolute) for crash recovery or re-encoding. |
 | Video VAE · `video_vae` | `(auto from latent)` | Automatically uses the Video VAE recorded in the handle / `manifest.json`, or override with a specific `.safetensors` in `models/vae`. |
 | Audio VAE · `audio_vae` | `(auto from latent)` | Automatically uses the Audio VAE recorded in the handle / `manifest.json` when audio latents are present (skipped when a fixed/override soundtrack is used). |
-| Video VAE Precision · `vae_precision` | `int8` | Passes `--quant vae-video-dec=<value>` (`int8`, `int8:bf16`, `int4`, `fp16`). |
+| Video VAE Precision · `vae_precision` | `auto` | Auto-detects FP16 vs INT8 Video VAE checkpoints (`auto`), or explicitly sets `--quant vae-video-dec=<value>` (`int8`, `int8:bf16`, `int4`, `fp16`). |
 | Video Codec · `video_codec` | `auto` | Output H.264 encoder: `auto` (prefers `h264_nvenc` when available), `libx264`, or `h264_nvenc`. |
 | CRF · `crf` | `16` | Quality level (`0–51`; `0` = lossless, `16` = default high quality). |
 | Pixel Format · `pix_fmt` | `yuv420p` | `yuv420p` or `yuv444p`. |

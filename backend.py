@@ -22,7 +22,7 @@ import torch
 from comfy import model_management, system_memory, utils
 import folder_paths
 
-from . import video_io
+from . import checkpoint as headers, video_io
 from .runtime import WORKER, doctor
 from .sampling import FPS, frame_length, reference_megapixels, step_location
 
@@ -261,7 +261,7 @@ def relay_output(directory, job):
     if not job.get("video"):
         return None, torch.from_numpy(np.load(directory / "image-output.npy", allow_pickle=False)).float().div_(255)
     from comfy_api.latest import InputImpl
-    from . import video_io
+    from . import checkpoint as headers, video_io
     interrupt = model_management.throw_exception_if_processing_interrupted
     clip = directory / "clip.mp4"
     dimensions = (job["width"] * job["scale"], job["height"] * job["scale"])
@@ -996,9 +996,32 @@ def outputs(directory, result, frames, fixed_audio, *, audio_mode="generate"):
     return latent, {"waveform": waveform, "sample_rate": rate}, pictures
 
 
-VAE_DECODE_PRECISIONS = ("int8", "int8:bf16", "int4", "fp16")
+VAE_DECODE_PRECISIONS = ("auto", "int8", "int8:bf16", "int4", "fp16")
 VIDEO_CODECS = ("auto", "libx264", "h264_nvenc")
 VIDEO_PIX_FMTS = ("yuv420p", "yuv444p")
+
+
+def _resolve_vae_decode_precision(video_vae, vae_precision):
+    """Resolve effective --quant vae-video-dec precision, auto-matching FP16 vs INT8 Video VAE checkpoints."""
+    detected = headers.probe_video_vae_precision(video_vae)
+    if vae_precision == "auto":
+        if detected is not None:
+            return detected
+        low = Path(video_vae).name.lower()
+        if any(tag in low for tag in ("fp16", "bf16", "fp32")):
+            return "fp16"
+        return None
+    if detected == "fp16" and vae_precision != "fp16":
+        raise ValueError(
+            f"Video VAE '{Path(video_vae).name}' is a floating-point checkpoint and requires "
+            f"Video VAE Precision = auto or fp16 (got {vae_precision!r})."
+        )
+    if detected == "int8" and vae_precision == "fp16":
+        raise ValueError(
+            f"Video VAE '{Path(video_vae).name}' is a quantized INT8 checkpoint and cannot run with "
+            f"Video VAE Precision = fp16 (use auto, int8, int8:bf16, or int4)."
+        )
+    return vae_precision
 
 
 def _cli_decode_env(runtime):
@@ -1013,7 +1036,7 @@ def _cli_decode_env(runtime):
 
 
 def run_cli_decode(directory, runtime, latent_specs, output_mp4, *, device, video_vae, audio_vae=None,
-                   vae_precision="int8", video_codec="auto", crf=16, pix_fmt="yuv420p", video_preset="",
+                   vae_precision="auto", video_codec="auto", crf=16, pix_fmt="yuv420p", video_preset="",
                    vram_cap_mib=0, ram_cap_mib=0, report=None):
     """Stream-decode one or more H3 .safetensors latents via official `tela decode` CLI."""
     executable = getattr(runtime, "executable", None)
@@ -1029,6 +1052,17 @@ def run_cli_decode(directory, runtime, latent_specs, output_mp4, *, device, vide
         raise ValueError(f"CRF must be in [0, 51], got {crf!r}")
     if not latent_specs:
         raise ValueError("No latent inputs supplied to Tela CLI decode.")
+    if headers.is_video_vae_file(video_vae) is False:
+        raise ValueError(
+            f"Video VAE '{Path(video_vae).name}' is not a MiniMax H3 Video VAE "
+            "(missing decoder.transformer_blocks.0.attn.to_qkv.weight)."
+        )
+    if audio_vae is not None and headers.is_audio_vae_file(audio_vae) is False:
+        raise ValueError(
+            f"Audio VAE '{Path(audio_vae).name}' is not a MiniMax H3 Audio VAE "
+            "(missing dec_in_proj.weight). Select minimax_h3_audio_vae_fp32.safetensors."
+        )
+    effective_precision = _resolve_vae_decode_precision(video_vae, vae_precision)
 
     directory = Path(directory)
     output_mp4 = Path(output_mp4)
@@ -1041,12 +1075,13 @@ def run_cli_decode(directory, runtime, latent_specs, output_mp4, *, device, vide
         "-o", str(output_mp4),
         "--device", str(int(device)),
         "--video-vae-decode", str(Path(video_vae).resolve()),
-        "--quant", f"vae-video-dec={vae_precision}",
         "--video-codec", video_codec,
         "--crf", str(int(crf)),
         "--pix-fmt", pix_fmt,
         "--offline",
     ]
+    if effective_precision is not None:
+        cmd += ["--quant", f"vae-video-dec={effective_precision}"]
     if audio_vae is not None:
         cmd += ["--audio-vae", str(Path(audio_vae).resolve())]
     if video_preset:
@@ -1087,12 +1122,12 @@ def run_cli_decode(directory, runtime, latent_specs, output_mp4, *, device, vide
         "decode_ms": round((time.monotonic() - started) * 1000),
         "log": str(log_path),
         "codec": video_codec,
-        "vae_precision": vae_precision,
+        "vae_precision": effective_precision or "auto",
     }
 
 
 def decode_latent_bundle(directory, runtime, bundle_source, target_mp4, *, device, video_vae, audio_vae=None,
-                         vae_precision="int8", video_codec="auto", crf=16, pix_fmt="yuv420p", video_preset="",
+                         vae_precision="auto", video_codec="auto", crf=16, pix_fmt="yuv420p", video_preset="",
                          vram_cap_mib=0, ram_cap_mib=0, override_audio=None, return_audio=False,
                          return_images=False, save_base_video=False, report=None):
     """Stream-decode a Latent Bundle (manifest or single safetensors) into ComfyUI VIDEO / optional AUDIO & IMAGES."""

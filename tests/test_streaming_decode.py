@@ -409,6 +409,57 @@ class StreamingNodeIntegrationTests(unittest.TestCase):
                 b.run_cli_decode(root, rt, ["seg0.safetensors"], out_mp4, device=0, video_vae=vae)
             self.assertEqual(ctx.exception.kind, "VRAM")
 
+            # Real safetensors header probing: FP16 Video VAE auto-selects fp16, rejects int8,
+            # and rejects passing a Video VAE as Audio VAE.
+            import struct
+
+            def write_st(path, tensors):
+                header = {}
+                off = 0
+                for name, dtype, nbytes in tensors:
+                    header[name] = {"dtype": dtype, "shape": [1], "data_offsets": [off, off + nbytes]}
+                    off += nbytes
+                raw = json.dumps(header).encode("utf-8")
+                path.write_bytes(struct.pack("<Q", len(raw)) + raw + (b"\x00" * off))
+
+            fp16_vae = root / "minimax_h3_video_vae_fp16.safetensors"
+            int8_vae = root / "minimax_h3_video_vae_int8_convrot.safetensors"
+            real_avae = root / "minimax_h3_audio_vae_fp32.safetensors"
+            write_st(fp16_vae, [("decoder.transformer_blocks.0.attn.to_qkv.weight", "F16", 2)])
+            write_st(int8_vae, [("decoder.transformer_blocks.0.attn.to_qkv.weight", "I8", 1)])
+            write_st(real_avae, [("dec_in_proj.weight", "F32", 4)])
+
+            # Passing Video VAE as Audio VAE fails fast with clear error.
+            with self.assertRaisesRegex(ValueError, "dec_in_proj.weight"):
+                b.run_cli_decode(root, rt, ["seg0.safetensors"], out_mp4, device=0,
+                                 video_vae=fp16_vae, audio_vae=fp16_vae)
+
+            # FP16 Video VAE + explicit int8 fails fast before spawning CLI.
+            with self.assertRaisesRegex(ValueError, "fp16"):
+                b.run_cli_decode(root, rt, ["seg0.safetensors"], out_mp4, device=0,
+                                 video_vae=fp16_vae, audio_vae=real_avae, vae_precision="int8")
+
+            # FP16 Video VAE + auto selects --quant vae-video-dec=fp16.
+            with (patch.object(b, "model_management", throw_exception_if_processing_interrupted=lambda: None),
+                  patch.object(b.subprocess, "Popen", side_effect=fake_popen) as popen):
+                fp16_info = b.run_cli_decode(
+                    root, rt, ["seg0.safetensors"], out_mp4, device=0,
+                    video_vae=fp16_vae, audio_vae=real_avae, vae_precision="auto",
+                )
+            self.assertEqual(fp16_info["vae_precision"], "fp16")
+            self.assertIn("vae-video-dec=fp16", popen.call_args.args[0])
+
+            # INT8 Video VAE + auto selects --quant vae-video-dec=int8.
+            out_mp4.unlink()
+            with (patch.object(b, "model_management", throw_exception_if_processing_interrupted=lambda: None),
+                  patch.object(b.subprocess, "Popen", side_effect=fake_popen) as popen):
+                int8_info = b.run_cli_decode(
+                    root, rt, ["seg0.safetensors"], out_mp4, device=0,
+                    video_vae=int8_vae, audio_vae=real_avae, vae_precision="auto",
+                )
+            self.assertEqual(int8_info["vae_precision"], "int8")
+            self.assertIn("vae-video-dec=int8", popen.call_args.args[0])
+
 
 if __name__ == "__main__":
     unittest.main()

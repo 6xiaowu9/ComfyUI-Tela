@@ -219,6 +219,46 @@ def _scan(stream, header):
     return findings, replacements, uses_quant_metadata
 
 
+def _read_header_if_safetensors(path):
+    try:
+        with Path(path).open("rb") as stream:
+            return read_header(stream)
+    except (OSError, ValueError):
+        return None
+
+
+def probe_video_vae_precision(path):
+    """Return 'fp16' or 'int8' from a Video VAE safetensors header, or None if unknown."""
+    header = _read_header_if_safetensors(path)
+    if header is None:
+        return None
+    probe = header.tensors.get("decoder.transformer_blocks.0.attn.to_qkv.weight")
+    if not probe:
+        return None
+    dtype = probe.get("dtype")
+    if dtype in ("F16", "BF16", "F32"):
+        return "fp16"
+    if dtype == "I8":
+        return "int8"
+    return None
+
+
+def is_video_vae_file(path):
+    """Return True/False for valid safetensors files, or None if not a valid safetensors file."""
+    header = _read_header_if_safetensors(path)
+    if header is None:
+        return None
+    return "decoder.transformer_blocks.0.attn.to_qkv.weight" in header.tensors
+
+
+def is_audio_vae_file(path):
+    """Return True/False for valid safetensors files, or None if not a valid safetensors file."""
+    header = _read_header_if_safetensors(path)
+    if header is None:
+        return None
+    return any(name == "dec_in_proj.weight" or name.endswith(".dec_in_proj.weight") for name in header.tensors)
+
+
 def inspect(path):
     with path.open("rb") as stream:
         header = read_header(stream)

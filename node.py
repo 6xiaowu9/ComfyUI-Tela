@@ -944,26 +944,44 @@ class TelaVideoDub(io.ComfyNode):
             return io.NodeOutput(out_video, out_audio, summary)
 
 
-def _resolve_decode_vae(selection, preferred_path, manifest_name, default_name, label, *, required=True):
+def _resolve_decode_vae(selection, preferred_path, manifest_name, default_name, label, *, required=True, validator=None):
     """Resolve a Video/Audio VAE path from explicit picker, wired handle, manifest metadata, or default."""
     if selection and selection not in (AUTO_FROM_LATENT, SELECT, NONE):
-        return backend.model_path("vae", selection)
+        chosen = backend.model_path("vae", selection)
+        if validator is not None and validator(chosen) is False:
+            raise ValueError(f"Selected {label} '{chosen.name}' is not a valid MiniMax H3 {label}.")
+        return chosen
+    candidates = []
     if preferred_path:
         p = Path(preferred_path)
         if p.is_file():
-            return p
+            candidates.append(p)
     if manifest_name:
         try:
-            return backend.model_path("vae", manifest_name)
+            candidates.append(backend.model_path("vae", manifest_name))
         except ValueError:
             pass
     if default_name:
         try:
-            return backend.model_path("vae", default_name)
+            candidates.append(backend.model_path("vae", default_name))
         except ValueError:
             pass
+    for p in candidates:
+        if validator is None or validator(p) is not False:
+            return p
+    # Scan models/vae for any matching valid VAE (e.g. differently named audio/video VAE).
+    if validator is not None:
+        for name in folder_paths.get_filename_list("vae"):
+            if not name.lower().endswith(".safetensors"):
+                continue
+            try:
+                p = backend.model_path("vae", name)
+            except ValueError:
+                continue
+            if validator(p) is True:
+                return p
     if required:
-        raise ValueError(f"Select a {label} .safetensors file in models/vae.")
+        raise ValueError(f"Select a valid MiniMax H3 {label} .safetensors file in models/vae.")
     return None
 
 
@@ -984,8 +1002,8 @@ class TelaLatentDecode(io.ComfyNode):
                 _latent_vae_picker("audio_vae", "Audio VAE",
                                    "Auto uses the Audio VAE from Tela Latent / manifest.json when audio latents are present."),
                 _enum("vae_precision", list(backend.VAE_DECODE_PRECISIONS), display_name="Video VAE Precision",
-                      default="int8", optional=True,
-                      tooltip="Tela CLI --quant vae-video-dec precision (int8, int8:bf16, int4, fp16)."),
+                      default="auto", optional=True,
+                      tooltip="auto detects FP16 vs INT8 Video VAE automatically; or explicitly pick int8, int8:bf16, int4, or fp16."),
                 _enum("video_codec", list(backend.VIDEO_CODECS), display_name="Video Codec",
                       default="auto", optional=True,
                       tooltip="Output H.264 encoder: auto (prefers h264_nvenc when available), libx264, or h264_nvenc."),
@@ -1016,7 +1034,7 @@ class TelaLatentDecode(io.ComfyNode):
 
     @classmethod
     def execute(cls, tela_latent=None, latent_path="", video_vae=AUTO_FROM_LATENT, audio_vae=AUTO_FROM_LATENT,
-                vae_precision="int8", video_codec="auto", crf=16, pix_fmt="yuv420p", video_preset="",
+                vae_precision="auto", video_codec="auto", crf=16, pix_fmt="yuv420p", video_preset="",
                 vram_limit_gb=0.0, ram_budget_gb=0.0, save_base_video=True, source_audio=None):
         handle = _unpack_options(tela_latent, "tela_latent", "Tela H3 Sampler")
         raw_path = (handle.get("manifest_path") or "") if handle else ""
@@ -1046,6 +1064,7 @@ class TelaLatentDecode(io.ComfyNode):
         video_vae_path = _resolve_decode_vae(
             video_vae, handle.get("video_vae_path"), bundle_source.get("video_vae"),
             "minimax_h3_video_vae_int8_convrot.safetensors", "Video VAE", required=True,
+            validator=headers.is_video_vae_file,
         )
         needs_audio_vae = (
             source_audio is None
@@ -1055,6 +1074,7 @@ class TelaLatentDecode(io.ComfyNode):
         audio_vae_path = _resolve_decode_vae(
             audio_vae, handle.get("audio_vae_path"), bundle_source.get("audio_vae"),
             "minimax_h3_audio_vae_fp32.safetensors", "Audio VAE", required=needs_audio_vae,
+            validator=headers.is_audio_vae_file,
         )
 
         vram_limit = sampling.gb_to_mib(vram_limit_gb)
@@ -1414,7 +1434,17 @@ class TelaH3Sampler(io.ComfyNode):
             text = backend.model_path("text_encoders", text_encoder)
             plato_path = backend.plato_key_path(plato_key) if plato_key and plato_key != NONE else None
             vae = backend.model_path("vae", video_vae)
+            if headers.is_video_vae_file(vae) is False:
+                raise ValueError(
+                    f"Video VAE '{vae.name}' is not a MiniMax H3 Video VAE "
+                    "(missing decoder.transformer_blocks.0.attn.to_qkv.weight)."
+                )
             sound_model = backend.model_path("vae", audio_vae) if audio_mode != "none" else None
+            if sound_model is not None and headers.is_audio_vae_file(sound_model) is False:
+                raise ValueError(
+                    f"Audio VAE '{sound_model.name}' is not a MiniMax H3 Audio VAE "
+                    "(missing dec_in_proj.weight). Select minimax_h3_audio_vae_fp32.safetensors."
+                )
             active_loras = []
             for item in sampling.parse_loras(list(loras or ())):
                 if item["on"] and item["strength"] != 0:
