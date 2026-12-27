@@ -31,11 +31,32 @@
 | Guidance (`guidance`) | Optional (Tela 0.5.21+, single window). Connect **Tela Guidance** for composable CFG (`--guidance`) and Skip-Layer Guidance (`--slg`). |
 | Advanced Options (`advanced_options`) | Optional. Connect **Tela Advanced Options** to override `Sampler`, `Window Count`, `Reference Selection`, `Audio Mode`, `Output Mode`, VRAM/RAM budgets and reserves, CFG, socket-only Negative Prompt, shifts, quantization, Spark Reblock Reuse, Plato Key, keyframe release, Prompt-Only Refs, reference video audio tweaks, and grouped resume/OOM retry. |
 
-Outputs in slot order: **Video Latent** (`0`), **Audio** (`1`), **Images** (`2`), **Live Preview** (`3`), **Video** (`4`), and **Render Info** (`5`). Connect **Render Info** (`5`) to **Tela Render Info** to inspect the inferred reference mode, live phase progress, resource estimates, window layout, and warnings. Checkpoint `.comfy_quant` inspection and repair live on **Tela Model Inspector**.
+Outputs in slot order: **Video Latent** (`0`), **Audio** (`1`), **Images** (`2`), **Live Preview** (`3`), **Video** (`4`), **Render Info** (`5`), and **Tela Latent** (`6`). Connect **Tela Latent** (`6`) to **Tela Latent Decode** for decoupled two-stage streaming decode with persistent on-disk latent caching. Connect **Render Info** (`5`) to **Tela Render Info** to inspect the inferred reference mode, live phase progress, resource estimates, window layout, and warnings. Checkpoint `.comfy_quant` inspection and repair live on **Tela Model Inspector**.
+
+## Tela Latent Decode
+
+Standalone streaming decoder node (`ComfyTelaLatentDecode`) under `Tela/H3` (requires Tela `0.6.1+` with the official `tela` CLI executable). Accepts either a wired **Tela Latent** (`TELA_LATENT`) handle from `Tela H3 Sampler` or a manual **Latent Path** pointing to any `manifest.json`, archive folder, or `tela_av_latent_v1` `.safetensors` file (absolute or relative to ComfyUI `output/`). Runs `tela decode` in a clean process with chunked `VideoWriter` streaming (~177 MiB RGB staging for 928×1664).
+
+| Input | Default | Usage |
+| --- | --- | --- |
+| Tela Latent · `tela_latent` | — | Optional `TELA_LATENT` handle from `Tela H3 Sampler`. Takes precedence over Latent Path when connected. |
+| Latent Path · `latent_path` | `""` | Optional path to `manifest.json`, bundle directory, or `.safetensors` (relative to `output/` or absolute) for crash recovery or re-encoding. |
+| Video VAE · `video_vae` | `(auto from latent)` | Automatically uses the Video VAE recorded in the handle / `manifest.json`, or override with a specific `.safetensors` in `models/vae`. |
+| Audio VAE · `audio_vae` | `(auto from latent)` | Automatically uses the Audio VAE recorded in the handle / `manifest.json` when audio latents are present (skipped when a fixed/override soundtrack is used). |
+| Video VAE Precision · `vae_precision` | `int8` | Passes `--quant vae-video-dec=<value>` (`int8`, `int8:bf16`, `int4`, `fp16`). |
+| Video Codec · `video_codec` | `auto` | Output H.264 encoder: `auto` (prefers `h264_nvenc` when available), `libx264`, or `h264_nvenc`. |
+| CRF · `crf` | `16` | Quality level (`0–51`; `0` = lossless, `16` = default high quality). |
+| Pixel Format · `pix_fmt` | `yuv420p` | `yuv420p` or `yuv444p`. |
+| Video Preset · `video_preset` | `""` | Optional FFmpeg encoder preset (e.g. `medium`/`fast` for `libx264`, `p4` for `h264_nvenc`). |
+| VRAM Budget (GB) / RAM Budget (GB) | `0.0` | Optional decode-process `--vram-budget` and `--ram-budget` caps (`0` = engine default). |
+| Save Base Video To Archive · `save_base_video` | `true` | Updates `base.mp4` and `status: "decoded"` in the latent bundle directory when decoding a manifest archive. |
+| Override Soundtrack · `source_audio` | — | Optional `AUDIO` track muxed losslessly (`-c:v copy`) instead of decoded audio. |
+
+Outputs in slot order: **Video** (`0`), **Audio** (`1`, extracted lazily only when connected), **Images** (`2`, expanded lazily only when connected), **Manifest Path** (`3`), and **Decode Info** (`4`).
 
 ## Tela Advanced Options
 
-Optional override node (`ComfyTelaAdvancedOptions`) under `Tela/H3` that connects to `Tela H3 Sampler` or `Tela Video Dub`'s **Advanced Options** input. When unconnected, the sampler uses the defaults listed below. All 24 inputs are optional; when connected, they override the sampler defaults (**Legacy Sampler** on `Tela H3 Sampler` still takes precedence over **Sampler** when linked). Direct Python callers and legacy API payloads passing these keys inline on `ComfyTelaH3Sampler` remain accepted.
+Optional override node (`ComfyTelaAdvancedOptions`) under `Tela/H3` that connects to `Tela H3 Sampler` or `Tela Video Dub`'s **Advanced Options** input. When unconnected, the sampler uses the defaults listed below. All 27 inputs are optional; when connected, they override the sampler defaults (**Legacy Sampler** on `Tela H3 Sampler` still takes precedence over **Sampler** when linked). Direct Python callers and legacy API payloads passing these keys inline on `ComfyTelaH3Sampler` remain accepted.
 
 | Input | Default | Usage |
 | --- | --- | --- |
@@ -43,7 +64,7 @@ Optional override node (`ComfyTelaAdvancedOptions`) under `Tela/H3` that connect
 | Window Count · `window_count` | `match_inputs` | Locks one render window per connected **Tela Window** entry by default. Switch to `auto` to allow splitting a single window via `||` prompt segments. |
 | Reference Selection · `reference_selection` | `mentioned` | Submits only the references named in prompts and their dependencies. Select `connected` to send all connected references. |
 | Audio Mode · `audio_mode` | `generate` | `generate` synthesizes native audio; `none` skips native audio and its reference conditioning (unless Output Soundtrack is connected); `forced` conditions on one reference audio track or one enabled reference video soundtrack. |
-| Output Mode · `output_mode` | `auto` | Chooses file (`video`) or image batch (`images`) based on whether **Video** is connected. Because `auto` inspects downstream links at runtime, it disables upstream caching; set `images` explicitly to re-enable caching. |
+| Output Mode · `output_mode` | `auto` | `auto` selects `latent_only` when only **Tela Latent** is wired, two-stage streaming `video` when **Video** is wired (on Tela 0.6.1+), otherwise `images`. Explicit options: `video`, `video_stream` (requires Tela 0.6.1+ CLI), `latent_only` (sample & persist Latent Bundle only), or `images`. |
 | VRAM Budget (GB) · `vram_limit_gb` | `0.0` | `0` uses available VRAM after reserve. Positive values cap the render's VRAM budget (automatically clamped to detected GPU VRAM in the UI). |
 | RAM Budget (GB) · `ram_budget_gb` | `0.0` | `0` uses Tela's default, including `TELA_RAM_BUDGET`. Positive values also cap the plugin RAM estimate and pass `ram-budget` on Tela 0.5.9+. Set `TELA_SPILL_DIR` locally to choose the spill directory. |
 | VRAM Reserve (GB) · `video_vram_reserve_gb` | `0.0` | Safety headroom subtracted from free VRAM in all modes. |
@@ -65,6 +86,7 @@ Optional override node (`ComfyTelaAdvancedOptions`) under `Tela/H3` that connect
 | Audio Lock Window · `audio_lock_window` | `""` | Tela 0.5.19+. Partial dialogue lock interval in `forced` Audio Mode, e.g. `0.4s-2.8s` or `400ms-2800ms`. Locks only `[start, end)` while regenerating ambience/SFX outside the window. |
 | Resume Groups · `resume_groups` | `false` | Retain verified groups under `__tela/jobs` for recovery after interruption. |
 | Retry Group OOM · `retry_group_oom` | `true` | Retry a confirmed memory allocation failure once in `grouped` mode after tightening settings. |
+| Reuse Cached Latent · `reuse_cached_latent` | `true` | Reuse a verified persistent Latent Bundle under `output/tela_latents/` when models, media, parameters, and seed match, skipping DiT sampling across reruns and restarts. |
 
 ### Long video
 

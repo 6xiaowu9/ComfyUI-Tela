@@ -167,7 +167,7 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
         nodes = asyncio.run(ext.get_node_list())
         ids = {cls.define_schema().node_id for cls in nodes}
         expected = {
-            "ComfyTelaH3Sampler", "ComfyTelaWindow", "ComfyTelaAdvancedOptions",
+            "ComfyTelaH3Sampler", "ComfyTelaLatentDecode", "ComfyTelaWindow", "ComfyTelaAdvancedOptions",
             "ComfyTelaLoraLoader", "ComfyTelaDialLoader", "ComfyTelaControlNet", "ComfyTelaGuidance", "ComfyTelaSpectralTracing",
             "ComfyTelaPreview", "ComfyTelaStatus",
             "ComfyTelaEngineManager", "ComfyTelaModelInspector", "ComfyTelaRelayVSR", "ComfyTelaVideoDub",
@@ -230,7 +230,7 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
         self.assertIs(_input_default(input_map["archive_latents"]), False)
 
         output_ids = [item.id for item in schema.outputs]
-        self.assertEqual(output_ids, ["video_latent", "audio", "images", "preview", "video", "status"])
+        self.assertEqual(output_ids, ["video_latent", "audio", "images", "preview", "video", "status", "tela_latent"])
 
         adv_schema = self.node.TelaAdvancedOptions.define_schema()
         adv_map = {item.id: item for item in adv_schema.inputs}
@@ -246,6 +246,7 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
             "use_guide_audio", "audio_lock_window",
             "resume_groups", "retry_group_oom",
             "refiner_residency", "cuda_graph", "step_cache", "prefix_noise_aug",
+            "reuse_cached_latent",
         ])
         self.assertEqual(_input_default(adv_map["native_sampler"]), "euler")
         self.assertEqual(_input_default(adv_map["window_count"]), "match_inputs")
@@ -276,6 +277,7 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
         self.assertEqual(params["refiner_residency"].default, "auto")
         self.assertEqual(params["cuda_graph"].default, "off")
         self.assertEqual(params["step_cache"].default, "off")
+        self.assertIs(params["reuse_cached_latent"].default, True)
         self.assertIsNone(params["guidance"].default)
 
     def test_advanced_options_validates_and_emits_typed_dict(self):
@@ -397,7 +399,7 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
 
         def render(spectral=None, **kwargs):
             return n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25,
-                                           attention="spark", spectral=spectral, **kwargs).args[-1]
+                                           attention="spark", spectral=spectral, **kwargs).args[5]
 
         with (patch.object(n.TelaH3Sampler, "hidden", hidden, create=True),
               patch.object(n, "model_management", InterruptProcessingException=InterruptedError),
@@ -468,13 +470,13 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
               patch.object(n.backend, "outputs", return_value=(None, None, None))):
             # Active LiteCa on 25-step euler passes step-cache=liteca even on 0.6.1 (cross-minor version).
             summary = n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25,
-                                              advanced_options=liteca_adv).args[-1]
+                                              advanced_options=liteca_adv).args[5]
             self.assertEqual(summary["step_cache"], "liteca")
             self.assertIn("step-cache=liteca", worker.call_args.args[2]["options"])
 
             # Tela 0.6.0+ prefix-noise-aug passes through and is rejected on Video Dub or < 0.6.0.
             aug_summary = n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25,
-                                                  advanced_options=aug_adv).args[-1]
+                                                  advanced_options=aug_adv).args[5]
             self.assertAlmostEqual(aug_summary["prefix_noise_aug"], 0.08)
             self.assertIn("prefix-noise-aug=0.08", worker.call_args.args[2]["options"])
             with self.assertRaisesRegex(ValueError, "Tela Video Dub"):
@@ -491,14 +493,14 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
 
             # Soft bypasses emit a warning and omit step-cache=liteca.
             low_step = n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 8,
-                                               advanced_options=liteca_adv).args[-1]
+                                               advanced_options=liteca_adv).args[5]
             self.assertEqual(low_step["step_cache"], "off")
             self.assertNotIn("step-cache=liteca", worker.call_args.args[2]["options"])
             self.assertTrue(any("at least 10 steps" in w for w in low_step["warnings"]))
 
             lcm_adv = n.TelaAdvancedOptions.execute(native_sampler="lcm", step_cache="liteca").args[0]
             stoch = n.TelaH3Sampler.execute("", "", "", "", 960, 544, windows, 42, 25,
-                                            advanced_options=lcm_adv).args[-1]
+                                            advanced_options=lcm_adv).args[5]
             self.assertEqual(stoch["step_cache"], "off")
             self.assertTrue(any("deterministic 1-stage sampler" in w for w in stoch["warnings"]))
 
@@ -703,7 +705,7 @@ class ModularNodesAndRoutesTests(unittest.TestCase):
               patch.object(n.runtime, "ensure", return_value=(engine, resources)),
               patch.object(n.backend, "run_worker", side_effect=fake_worker),
               patch.object(n.backend, "outputs", return_value=(None, None, None))):
-            summary = n.TelaH3Sampler.execute("ckpt.safetensors", "", "", "", 960, 544, windows, 42, 15).args[-1]
+            summary = n.TelaH3Sampler.execute("ckpt.safetensors", "", "", "", 960, 544, windows, 42, 15).args[5]
 
         start_ev = next(e for e in emitted if e.get("phase") == "start")
         self.assertEqual((start_ev["width"], start_ev["height"], start_ev["steps"], start_ev["seed"]), (960, 544, 15, 42))

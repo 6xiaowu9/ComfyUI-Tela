@@ -721,6 +721,16 @@ def total_frames_for_windows(count, window_frames, overlap, *, grouped=False):
     return total
 
 
+DECODE_MODES = ("memory", "stream", "off")
+STREAM_DECODE_CHUNK_FRAMES = 20  # Tela v0.6.1 ViT3DDecoder k_tokens_chunk_size (5) * k_vae_ratio_t (4)
+
+
+def stream_decode_rgb_bytes(width, height, frames):
+    """Host RGB staging estimate matching Tela v0.6.1 decode_host_need_bytes() for streamed VideoWriter output."""
+    chunk_frames = 1 if frames <= 1 else min(frames, STREAM_DECODE_CHUNK_FRAMES)
+    return 2 * chunk_frames * width * height * 3
+
+
 @dataclass(frozen=True)
 class Workload:
     width: int
@@ -738,6 +748,7 @@ class Workload:
     guide_rgb_sizes: tuple = ()  # (bytes per frame, count, window scope) for grouped disk-backed guides
     file_output: bool = False
     return_latent: bool = False
+    decode_mode: str = "memory"
 
     def reference_tokens(self, length, patches, pictures, guides, audio):
         ref_video = 0
@@ -762,12 +773,16 @@ class Workload:
         # The native estimator reserves 400 MiB + 2560 MiB and 78 KiB/row.
         # The cap also includes the 450 MiB the engine reserves for context.
         base = (400 + 2560 + 450) * MIB
+        if self.decode_mode == "off":
+            return {"sampling": base + tokens * 78 * 1024}
         # Tela 0.5.20 video_vae.cpp: FP16 canvas (17+5), previous
         # overlap (5), RGB8 output (17). The tile workspace is adaptive.
         decode_rgb = self.width * self.height * 3 * ((17 + 5 + 5) * 2 + 17)
         return {"sampling": base + tokens * 78 * 1024, "decode": base + decode_rgb}
 
     def stage_estimates(self, length, windowed):
+        if self.decode_mode not in DECODE_MODES:
+            raise ValueError(f"Unknown decode_mode: {self.decode_mode!r}")
         gpu = max(self.vram_stages(length).values())
         pixels = self.width * self.height
         latent_frame = self.width // 16 * (self.height // 16) * 24 * 4
@@ -777,6 +792,23 @@ class Workload:
         for frame_bytes, count, _ in self.guide_rgb_sizes:
             base += frame_bytes * (min(count, self.frames) + 8 * 12)
         sampling = base + full_latent * (4 if windowed else 2) + window_latent * (12 if windowed else 4)
+        audio_latent = math.ceil(self.frames / FPS * 40) * 32 * 2 * 4 if self.with_audio else 0
+        if self.decode_mode == "off":
+            return gpu, {
+                "sampling": sampling + audio_latent,
+                "output": full_latent + audio_latent,
+            }
+        if self.decode_mode == "stream":
+            # Stage 1 runs with decode=off and exits before Stage 2 (tela decode)
+            # starts in a fresh process with chunked VideoWriter streaming.
+            stream_rgb = stream_decode_rgb_bytes(self.width, self.height, self.frames)
+            audio = math.ceil(self.frames / FPS * 48000) * 2 * 4 if self.with_audio else 0
+            decode_process_base = 1024 * MIB
+            return gpu, {
+                "sampling": sampling + audio_latent,
+                "decode": decode_process_base + stream_rgb + full_latent + audio,
+                "output": (full_latent if self.return_latent else 0) + (3 * audio if self.with_audio else 0),
+            }
         if not self.file_output:
             # Preserve the existing conservative full-tensor estimate.
             return gpu, {"images": sampling + pixels * self.frames * 18}
@@ -892,12 +924,16 @@ def plan_windows(work, prompt_count, resources, *, policy="auto", manual_frames=
         tail_delta = abs(windows[-2][1] - windows[-1][0] - overlap) if len(windows) > 1 else 0
         score = (len(windows), tail_delta, gpu)
         if best is None or score < best[0]:
+            decode_rgb_mib = (
+                math.ceil(probe.width * probe.height * probe.frames * 3 / MIB)
+                if probe.decode_mode == "memory" else 0
+            )
             best = (score, WindowPlan(
                 work.frames, actual, overlap, ("average" if work.guides or any(load[1] for load in work.reference_loads)
                                               else "pin") if blend == "auto" else blend,
                 windows, gpu, cpu, vram, visible_gpu, visible_ram, ram, stages_mib,
                 {k: math.ceil(v / MIB) for k, v in work.vram_stages(actual).items()},
-                ram_reserve, math.ceil(probe.width * probe.height * probe.frames * 3 / MIB),
+                ram_reserve, decode_rgb_mib,
             ))
             if len(windows) == 1:
                 break

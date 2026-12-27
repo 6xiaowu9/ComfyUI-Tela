@@ -27,6 +27,7 @@ DIAL_LOADER_ID = "ComfyTelaDialLoader"
 CONTROLNET_ID = "ComfyTelaControlNet"
 GUIDANCE_ID = "ComfyTelaGuidance"
 VIDEO_DUB_ID = "ComfyTelaVideoDub"
+LATENT_DECODE_ID = "ComfyTelaLatentDecode"
 ENGINE_ID = "ComfyTelaEngineManager"
 INSPECTOR_ID = "ComfyTelaModelInspector"
 STATUS_ID = "ComfyTelaStatus"
@@ -34,6 +35,7 @@ ADVANCED_OPTIONS_ID = "ComfyTelaAdvancedOptions"
 PREFIX = "/comfy-tela"
 EVENT = "comfy-tela.status"
 SELECT = "(select a safetensors file)"
+AUTO_FROM_LATENT = "(auto from latent)"
 NONE = "(none)"
 _ROUTE_SERVERS = set()
 WINDOWS = io.Custom("TELA_WINDOWS")
@@ -45,6 +47,7 @@ SPECTRAL = io.Custom("TELA_SPECTRAL")
 LIVE_PREVIEW = io.Custom("TELA_LIVE_PREVIEW")
 STATUS = io.Custom("TELA_STATUS")
 ADVANCED_OPTIONS = io.Custom("TELA_ADVANCED_OPTIONS")
+TELA_LATENT = io.Custom("TELA_LATENT")
 PREVIEW_ID = "ComfyTelaPreview"
 PREVIEW_HISTORY_LIMIT = 8
 SCHEDULERS = ("tela", "simple", "normal", "sgm_uniform", "karras", "exponential")
@@ -59,6 +62,12 @@ def _enum(input_id, choices, **options):
 def _models(input_id, directory, preferred, label):
     choices = [name for name in folder_paths.get_filename_list(directory) if name.lower().endswith(".safetensors")]
     return _enum(input_id, [SELECT, *choices], display_name=label, default=preferred if preferred in choices else SELECT)
+
+
+def _latent_vae_picker(input_id, label, tooltip):
+    choices = [name for name in folder_paths.get_filename_list("vae") if name.lower().endswith(".safetensors")]
+    return _enum(input_id, [AUTO_FROM_LATENT, *choices], display_name=label, default=AUTO_FROM_LATENT,
+                 optional=True, tooltip=tooltip)
 
 
 def _plato_keys(input_id, label, *, advanced=True):
@@ -445,9 +454,9 @@ class TelaAdvancedOptions(io.ComfyNode):
                 _enum("audio_mode", ["generate", "none", "forced"], display_name="Audio Mode", default="generate",
                       optional=True,
                       tooltip="Generate audio, render without native audio, or condition on one existing soundtrack."),
-                _enum("output_mode", ["images", "video", "auto"], display_name="Output Mode", default="auto",
-                      optional=True,
-                      tooltip="auto uses Video output when Video is connected, otherwise Images. Video streams RGB to an H.264 file."),
+                _enum("output_mode", ["images", "video", "video_stream", "latent_only", "auto"],
+                      display_name="Output Mode", default="auto", optional=True,
+                      tooltip="auto streams to Video when Video is connected, skips decode when only Tela Latent is connected, otherwise Images. video/video_stream use Tela 0.6.1+ two-stage streaming decode with persistent latents. latent_only saves latents for Tela Latent Decode."),
                 io.Float.Input("vram_limit_gb", display_name="VRAM Budget (GB)", default=0.0, min=0, max=1024, step=0.25,
                                optional=True,
                                tooltip="0 uses available VRAM. Positive values cap the render's VRAM budget."),
@@ -495,6 +504,8 @@ class TelaAdvancedOptions(io.ComfyNode):
                 io.Float.Input("prefix_noise_aug", display_name="Prefix Noise Aug", default=0.0, min=0.0, max=0.5, step=0.01,
                                optional=True,
                                tooltip="Asymmetric flow-matching noise augmentation on pinned video prefix frames (Tela 0.6.0+, e.g. 0.05-0.10 for --extend and pin/warmup windows; rejected with Video Dub)."),
+                io.Boolean.Input("reuse_cached_latent", display_name="Reuse Cached Latent", default=True, optional=True,
+                                 tooltip="Reuse a verified persistent Latent Bundle in output/tela_latents/ when parameters and seed match, skipping DiT sampling."),
             ],
             outputs=[ADVANCED_OPTIONS.Output("advanced_options", display_name="Advanced Options")],
         )
@@ -519,7 +530,7 @@ class TelaAdvancedOptions(io.ComfyNode):
                 refiner_residency="auto", cuda_graph="off",
                 plato_key=NONE, keyframe_until=0.0, prompt_only_refs="", use_guide_audio=False,
                 audio_lock_window="", resume_groups=False, retry_group_oom=True, step_cache="off",
-                prefix_noise_aug=0.0):
+                prefix_noise_aug=0.0, reuse_cached_latent=True):
         sampling.sampler_name(native_sampler)
         if window_count not in ("auto", "match_inputs"):
             raise ValueError("Invalid Window Count setting. Choose auto or match_inputs.")
@@ -527,7 +538,7 @@ class TelaAdvancedOptions(io.ComfyNode):
             raise ValueError("Choose Connected or Mentioned for Reference Selection.")
         if audio_mode not in ("generate", "none", "forced"):
             raise ValueError("Choose generate, none, or forced for Audio Mode.")
-        if output_mode not in ("images", "video", "auto"):
+        if output_mode not in ("images", "video", "video_stream", "latent_only", "auto"):
             raise ValueError("Unknown Tela output mode.")
         if refiner_residency not in sampling.REFINER_RESIDENCIES:
             raise ValueError("Invalid Refiner Residency. Choose auto or host.")
@@ -573,6 +584,7 @@ class TelaAdvancedOptions(io.ComfyNode):
             "audio_lock_window": audio_lock_window,
             "resume_groups": bool(resume_groups),
             "retry_group_oom": bool(retry_group_oom),
+            "reuse_cached_latent": bool(reuse_cached_latent),
         })
 
 
@@ -932,6 +944,173 @@ class TelaVideoDub(io.ComfyNode):
             return io.NodeOutput(out_video, out_audio, summary)
 
 
+def _resolve_decode_vae(selection, preferred_path, manifest_name, default_name, label, *, required=True):
+    """Resolve a Video/Audio VAE path from explicit picker, wired handle, manifest metadata, or default."""
+    if selection and selection not in (AUTO_FROM_LATENT, SELECT, NONE):
+        return backend.model_path("vae", selection)
+    if preferred_path:
+        p = Path(preferred_path)
+        if p.is_file():
+            return p
+    if manifest_name:
+        try:
+            return backend.model_path("vae", manifest_name)
+        except ValueError:
+            pass
+    if default_name:
+        try:
+            return backend.model_path("vae", default_name)
+        except ValueError:
+            pass
+    if required:
+        raise ValueError(f"Select a {label} .safetensors file in models/vae.")
+    return None
+
+
+class TelaLatentDecode(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id=LATENT_DECODE_ID, display_name="Tela Latent Decode", category="Tela/H3",
+            description="Stream-decode a persistent Tela H3 Latent Bundle (manifest.json or .safetensors) via official `tela decode` CLI with minimal RAM/VRAM usage.",
+            hidden=[io.Hidden.unique_id, io.Hidden.dynprompt],
+            inputs=[
+                TELA_LATENT.Input("tela_latent", display_name="Tela Latent", optional=True,
+                                  tooltip="Connect Tela H3 Sampler's Tela Latent output to decode without re-sampling when parameters/seed are unchanged."),
+                io.String.Input("latent_path", display_name="Latent Path", default="", optional=True,
+                                tooltip="Optional path to a Tela latent manifest.json, archive directory, or .safetensors file (relative to ComfyUI output/ or absolute). Used when Tela Latent is disconnected."),
+                _latent_vae_picker("video_vae", "Video VAE",
+                                   "Auto uses the Video VAE from Tela Latent / manifest.json, or override with a specific Video VAE."),
+                _latent_vae_picker("audio_vae", "Audio VAE",
+                                   "Auto uses the Audio VAE from Tela Latent / manifest.json when audio latents are present."),
+                _enum("vae_precision", list(backend.VAE_DECODE_PRECISIONS), display_name="Video VAE Precision",
+                      default="int8", optional=True,
+                      tooltip="Tela CLI --quant vae-video-dec precision (int8, int8:bf16, int4, fp16)."),
+                _enum("video_codec", list(backend.VIDEO_CODECS), display_name="Video Codec",
+                      default="auto", optional=True,
+                      tooltip="Output H.264 encoder: auto (prefers h264_nvenc when available), libx264, or h264_nvenc."),
+                io.Int.Input("crf", display_name="CRF", default=16, min=0, max=51, optional=True,
+                             tooltip="Constant Rate Factor / quality (0 = lossless, 16 = default high quality)."),
+                _enum("pix_fmt", list(backend.VIDEO_PIX_FMTS), display_name="Pixel Format",
+                      default="yuv420p", optional=True),
+                io.String.Input("video_preset", display_name="Video Preset", default="", optional=True,
+                                tooltip="Optional FFmpeg encoder preset (e.g. medium/fast for libx264, p4 for h264_nvenc)."),
+                io.Float.Input("vram_limit_gb", display_name="VRAM Budget (GB)", default=0.0, min=0, max=1024, step=0.25,
+                               optional=True),
+                io.Float.Input("ram_budget_gb", display_name="RAM Budget (GB)", default=0.0, min=0, max=1024, step=0.25,
+                               optional=True),
+                io.Boolean.Input("save_base_video", display_name="Save Base Video To Archive", default=True,
+                                 optional=True,
+                                 tooltip="Update base.mp4 and status='decoded' in the latent archive directory when decoding a manifest bundle."),
+                io.Audio.Input("source_audio", display_name="Override Soundtrack", optional=True,
+                               tooltip="Optional external audio track to mux losslessly (-c:v copy) instead of decoded audio."),
+            ],
+            outputs=[
+                io.Video.Output("video", display_name="Video"),
+                io.Audio.Output("audio", display_name="Audio"),
+                io.Image.Output("images", display_name="Images"),
+                io.String.Output("manifest_path", display_name="Manifest Path"),
+                STATUS.Output("status", display_name="Decode Info"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, tela_latent=None, latent_path="", video_vae=AUTO_FROM_LATENT, audio_vae=AUTO_FROM_LATENT,
+                vae_precision="int8", video_codec="auto", crf=16, pix_fmt="yuv420p", video_preset="",
+                vram_limit_gb=0.0, ram_budget_gb=0.0, save_base_video=True, source_audio=None):
+        handle = _unpack_options(tela_latent, "tela_latent", "Tela H3 Sampler")
+        raw_path = (handle.get("manifest_path") or "") if handle else ""
+        if not raw_path:
+            raw_path = str(latent_path or "").strip()
+        if not raw_path:
+            raise ValueError("Connect Tela Latent from Tela H3 Sampler or provide a Latent Path (manifest.json or .safetensors).")
+        if vae_precision not in backend.VAE_DECODE_PRECISIONS:
+            raise ValueError(f"Invalid Video VAE Precision: {vae_precision!r}")
+        if video_codec not in backend.VIDEO_CODECS:
+            raise ValueError(f"Invalid Video Codec: {video_codec!r}")
+        if pix_fmt not in backend.VIDEO_PIX_FMTS:
+            raise ValueError(f"Invalid Pixel Format: {pix_fmt!r}")
+        if not 0 <= int(crf) <= 51:
+            raise ValueError("CRF must be in [0, 51].")
+
+        output_root = Path(folder_paths.get_output_directory()).resolve()
+        bundle_source = video_io.resolve_bundle_source(raw_path, output_root=output_root)
+
+        nodes = _prompt_node_map(cls.hidden.dynprompt) if getattr(cls, "hidden", None) else {}
+        unique_id = cls.hidden.unique_id if getattr(cls, "hidden", None) else ""
+        slots = {slot for node in nodes.values() for link in (node.get("inputs") or {}).values()
+                 for src, slot in [_resolve_preview_source(nodes, link)] if src == str(unique_id)}
+        return_audio = "1" in slots
+        return_images = "2" in slots
+
+        video_vae_path = _resolve_decode_vae(
+            video_vae, handle.get("video_vae_path"), bundle_source.get("video_vae"),
+            "minimax_h3_video_vae_int8_convrot.safetensors", "Video VAE", required=True,
+        )
+        needs_audio_vae = (
+            source_audio is None
+            and bundle_source.get("soundtrack") is None
+            and any(g.get("audio_latent") for g in bundle_source["groups"])
+        )
+        audio_vae_path = _resolve_decode_vae(
+            audio_vae, handle.get("audio_vae_path"), bundle_source.get("audio_vae"),
+            "minimax_h3_audio_vae_fp32.safetensors", "Audio VAE", required=needs_audio_vae,
+        )
+
+        vram_limit = sampling.gb_to_mib(vram_limit_gb)
+        ram_budget = sampling.gb_to_mib(ram_budget_gb)
+        video_io.check_tools(audio=needs_audio_vae or source_audio is not None or bundle_source.get("soundtrack") is not None)
+
+        device = backend.cuda_device()
+        model_management.throw_exception_if_processing_interrupted()
+        model_management.free_memory(1e30, model_management.get_torch_device())
+        model_management.soft_empty_cache()
+        gc.collect()
+        engine, resources = runtime.ensure(device)
+        engine_ver = runtime.supported_version(engine.version)
+        if not runtime.version_at_least(engine_ver, (0, 6, 1)) or not getattr(engine, "executable", None) or not Path(engine.executable).is_file():
+            raise RuntimeError("Tela Latent Decode requires Tela 0.6.1 or later with the official tela CLI executable.")
+
+        execution = uuid4().hex
+        temp = Path(folder_paths.get_temp_directory()).resolve()
+        temp.mkdir(parents=True, exist_ok=True)
+        target = temp / f"tela-decode-{execution}.mp4"
+        with tempfile.TemporaryDirectory(prefix="comfy-tela-decode-", dir=temp) as work_dir:
+            video_out, audio_out, images_out, decode_info = backend.decode_latent_bundle(
+                work_dir, engine, bundle_source, target,
+                device=device, video_vae=video_vae_path, audio_vae=audio_vae_path,
+                vae_precision=vae_precision, video_codec=video_codec, crf=int(crf), pix_fmt=pix_fmt,
+                video_preset=video_preset, vram_cap_mib=vram_limit, ram_cap_mib=ram_budget,
+                override_audio=source_audio, return_audio=return_audio, return_images=return_images,
+                save_base_video=bool(save_base_video),
+            )
+        manifest_path = bundle_source.get("manifest_path")
+        manifest_out = ""
+        if manifest_path is not None:
+            try:
+                manifest_out = os.path.relpath(manifest_path, output_root).replace("\\", "/")
+            except ValueError:
+                manifest_out = str(manifest_path)
+        else:
+            manifest_out = str(bundle_source["groups"][0]["file"])
+        summary = {
+            "phase": "done",
+            "mode": "LatentDecode",
+            "run": execution,
+            "engine": resources["version"],
+            "gpu": resources.get("gpu"),
+            "width": bundle_source["width"],
+            "height": bundle_source["height"],
+            "frames": bundle_source["frames"],
+            "video_vae": video_vae_path.name,
+            "audio_vae": audio_vae_path.name if audio_vae_path is not None else "",
+            "latent_archive": manifest_out,
+            "cache_hit": bool(handle.get("cache_hit")),
+            **decode_info,
+        }
+        return io.NodeOutput(video_out, audio_out, images_out, manifest_out, summary, ui={"tela": [summary]})
+
+
 class TelaH3Sampler(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -967,7 +1146,7 @@ class TelaH3Sampler(io.ComfyNode):
                       tooltip="Anchor takes the next group's first frame from the overlap. Overlap Video guides its first window with the overlap clip. Extend (Tela 0.5.21+; lossless latent chaining on 0.6.0+) locks the overlap frames (and 39+51k audio) natively in latent space via --extend."),
                 io.Boolean.Input("return_latent", display_name="Return Latent (Video)", default=False, optional=True),
                 io.Boolean.Input("archive_latents", display_name="Archive Latents (Video)", default=False, optional=True,
-                                 tooltip="Keep the pre-upscale video and full H3 latent per render in output/tela_latents. Includes group overlaps."),
+                                 tooltip="Keep base.mp4 and full H3 latent safetensors in output/tela_latents. Always saved automatically in streaming/latent_only modes (Tela 0.6.1+)."),
                 io.Int.Input("seed", display_name="Seed", default=1, min=0, max=0xFFFFFFFFFFFFFFFF, control_after_generate=True),
                 io.Int.Input("steps", display_name="Steps", default=25, min=1, max=100),
                 io.Image.Input("first_frame", display_name="First Frame", optional=True),
@@ -1000,6 +1179,7 @@ class TelaH3Sampler(io.ComfyNode):
                 LIVE_PREVIEW.Output("preview", display_name="Live Preview"),
                 io.Video.Output("video", display_name="Video"),
                 STATUS.Output("status", display_name="Render Info"),
+                TELA_LATENT.Output("tela_latent", display_name="Tela Latent"),
             ],
         )
 
@@ -1011,7 +1191,8 @@ class TelaH3Sampler(io.ComfyNode):
         # Auto and on-demand file outputs depend on downstream links, which
         # are not part of ComfyUI's upstream cache key.
         output_mode = (adv_opts or {}).get("output_mode", inputs.get("output_mode", "auto"))
-        if output_mode != "images":
+        reuse_cached = (adv_opts or {}).get("reuse_cached_latent", inputs.get("reuse_cached_latent", True))
+        if output_mode not in ("images", "latent_only") or (output_mode == "latent_only" and not reuse_cached):
             return float("nan")
         audio_mode = (adv_opts or {}).get("audio_mode", inputs.get("audio_mode", "generate"))
         paths = []
@@ -1051,7 +1232,7 @@ class TelaH3Sampler(io.ComfyNode):
                 refiner_residency="auto", cuda_graph="off", step_cache="off", prefix_noise_aug=0.0,
                 output_mode="auto", execution_mode="native", group_size=6, continuation="overlap_video",
                 resume_groups=False, return_latent=False, video_vram_reserve_gb=0.0, video_ram_reserve_gb=0.0, retry_group_oom=True,
-                archive_latents=False, advanced_options=None, spectral=None):
+                archive_latents=False, advanced_options=None, spectral=None, reuse_cached_latent=True):
         adv_opts = _unpack_options(advanced_options, "advanced", "Tela Advanced Options")
         if adv_opts:
             native_sampler = adv_opts.get("native_sampler", native_sampler)
@@ -1080,6 +1261,7 @@ class TelaH3Sampler(io.ComfyNode):
             audio_lock_window = adv_opts.get("audio_lock_window", audio_lock_window)
             resume_groups = adv_opts.get("resume_groups", resume_groups)
             retry_group_oom = adv_opts.get("retry_group_oom", retry_group_oom)
+            reuse_cached_latent = adv_opts.get("reuse_cached_latent", reuse_cached_latent)
         guidance_cfg = _unpack_options(guidance, "guidance", "Tela Guidance")
         guidance_opt = guidance_cfg.get("guidance") if guidance_cfg else None
         slg_opt = guidance_cfg.get("slg") if guidance_cfg else None
@@ -1139,9 +1321,13 @@ class TelaH3Sampler(io.ComfyNode):
             nodes = _prompt_node_map(cls.hidden.dynprompt)
             slots = {slot for node in nodes.values() for link in (node.get("inputs") or {}).values()
                      for src, slot in [_resolve_preview_source(nodes, link)] if src == str(unique_id)}
-            if output_mode not in ("images", "video", "auto") or execution_mode not in ("native", "grouped"):
+            if output_mode not in ("images", "video", "video_stream", "latent_only", "auto") or execution_mode not in ("native", "grouped"):
                 raise ValueError("Unknown Tela output or execution mode.")
-            file_output = output_mode == "video" or (output_mode == "auto" and "4" in slots)
+            latent_slot = "6" in slots
+            video_slot = "4" in slots
+            image_slot = "2" in slots
+            latent_only = (output_mode == "latent_only") or (output_mode == "auto" and latent_slot and not video_slot and not image_slot)
+            file_output = (output_mode in ("video", "video_stream")) or (output_mode == "auto" and video_slot)
             grouped = execution_mode == "grouped"
             if isinstance(windows, dict):
                 entries = tuple(entry for group in sampling.ordered(windows) for entry in group)
@@ -1163,19 +1349,21 @@ class TelaH3Sampler(io.ComfyNode):
                     raise ValueError("LiteCa Step Cache cannot be combined with Spectral Tracing.")
             if step_cache == "liteca" and controlnet is not None:
                 raise ValueError("LiteCa Step Cache cannot be combined with ControlNet.")
-            if archive_latents and not file_output:
-                raise ValueError("Archive Latents requires Video output. For Images, connect Video Latent to Save Latent.")
-            if (file_output and "2" in slots) or (not file_output and "4" in slots):
+            if archive_latents and not (file_output or latent_only):
+                raise ValueError("Archive Latents requires Video or Latent output. For Images, connect Video Latent to Save Latent.")
+            if ((file_output or latent_only) and image_slot) or (not file_output and video_slot):
                 raise ValueError("Choose Images or Video and disconnect the unused output. Both cannot be requested together.")
-            if file_output and "0" in slots and not return_latent:
+            if (file_output or latent_only) and "0" in slots and not return_latent:
                 raise ValueError("Enable Return Latent for native Video or disconnect Video Latent.")
-            if grouped and (not file_output or return_latent or continuation not in ("independent", "anchor", "overlap_video", "extend")):
+            if grouped and (not (file_output or latent_only) or return_latent or continuation not in ("independent", "anchor", "overlap_video", "extend")):
                 raise ValueError("Grouped requires Video output without Return Latent and a valid continuation mode.")
             if file_output:
                 from comfy_api.latest import InputImpl
                 if not hasattr(InputImpl, "VideoFromFile"):
                     raise RuntimeError("Update ComfyUI to use VideoFromFile.")
                 video_io.check_tools(audio=source_audio is not None or audio_mode != "none")
+            elif latent_only and grouped and continuation in ("anchor", "overlap_video"):
+                video_io.check_tools(audio=False)
             model = backend.model_path("diffusion_models", checkpoint)
             report_quant = headers.inspect(model)
             pictures = sampling.connected_references(reference_images, "全局图像", expand=backend.image_batch)
@@ -1472,11 +1660,36 @@ class TelaH3Sampler(io.ComfyNode):
                 snapshot_bytes = width * height * 3 * min(frames, preview_cfg["preview_frames"])
                 media_bytes += 3 * snapshot_bytes
                 media_bytes += backend.PreviewEncoder.max_snapshot_bytes * (PREVIEW_HISTORY_LIMIT + 1)
+            cli_exe = getattr(engine, "executable", None)
+            has_cli_decode = (
+                runtime.version_at_least(engine_ver, (0, 6, 1))
+                and cli_exe is not None
+                and Path(cli_exe).is_file()
+            )
+            supports_one_shot = runtime.version_at_least(engine_ver, (0, 6, 1))
+            if output_mode == "video_stream":
+                if not has_cli_decode:
+                    raise ValueError("Video Stream mode requires Tela 0.6.1 or later with the official tela CLI executable.")
+                if audio_lock is not None:
+                    raise ValueError("Video Stream mode does not support partial Audio Lock Window. Use video mode or clear Audio Lock Window.")
+                use_stream_decode = True
+            elif file_output:
+                use_stream_decode = bool(has_cli_decode and audio_lock is None)
+            else:
+                use_stream_decode = False
+            if latent_only and not runtime.version_at_least(engine_ver, (0, 6, 0)):
+                raise ValueError("Latent Only mode requires Tela 0.6.0 or later.")
+            if latent_only and grouped and continuation in ("anchor", "overlap_video") and not has_cli_decode:
+                raise ValueError(f"Grouped {continuation} continuation in Latent Only mode requires Tela 0.6.1+ with the official tela CLI executable.")
+            use_latent_bundle = bool(latent_only or use_stream_decode)
+            decode_mode = "off" if latent_only else ("stream" if use_stream_decode else "memory")
+
             work = sampling.Workload(
                 width, height, frames, media_bytes=media_bytes,
                 model_buffer_bytes=sampling.MIB * 1024 + min(sampling.MIB * 2048, text.stat().st_size // 12),
                 reference_loads=reference_loads, with_audio=audio_mode != "none",
-                file_output=file_output, return_latent=return_latent, guide_rgb_sizes=tuple(file_guides),
+                file_output=file_output or latent_only, return_latent=return_latent,
+                guide_rgb_sizes=tuple(file_guides), decode_mode=decode_mode,
             )
             if ram_budget and not runtime.version_at_least(engine_ver, (0, 5, 9)):
                 raise ValueError("RAM Budget requires Tela 0.5.9 or later.")
@@ -1618,7 +1831,37 @@ class TelaH3Sampler(io.ComfyNode):
                                      for g in groups)
             requirements = []
             archive_dir = None
-            if file_output:
+            bundle_root = None
+            if use_latent_bundle:
+                bundle_root = Path(folder_paths.get_output_directory()).resolve() / "tela_latents"
+                latent_sizes = [(sampling.latent_length(g.plan.input_frames) * (width // 16) * (height // 16) * 24 * 4
+                                 + g.plan.input_frames * 1024 + 65536) for g in groups]
+                video_disk = (
+                    video_io.disk_estimate(frames, len(groups), width, height, fixed[1] if fixed else 48000,
+                                           anchor=grouped and continuation == "anchor")
+                    if file_output else 0
+                )
+                disk += video_disk
+                requirements.append(("latent archive", bundle_root.parent, sum(latent_sizes) + video_disk // 2))
+                if grouped and continuation == "extend" and use_latent_extend:
+                    overlap_bytes = sum(
+                        sampling.latent_length(g.skip) * (width // 16) * (height // 16) * 24 * 4
+                        + g.skip * 1024 + 65536
+                        for g in groups if g.skip
+                    )
+                    requirements.append(("overlap references", bundle_root.parent, overlap_bytes))
+                if file_output:
+                    saves = sum(n.get("class_type") == "SaveVideo" and
+                                _resolve_preview_source(nodes, n.get("inputs", {}).get("video")) == (str(unique_id), "4")
+                                for n in nodes.values())
+                    if saves:
+                        requirements.append(("Save Video", folder_paths.get_output_directory(), saves * video_disk // 2))
+                cache = Path(os.getenv("TELA_CACHE") or Path.home() / ".cache" / "tela")
+                spill = Path(os.getenv("TELA_SPILL_DIR") or cache / "spill")
+                if not spill.is_absolute():
+                    spill = engine.root / spill
+                requirements.append(("weight spill", spill, 0))
+            elif file_output:
                 video_disk = video_io.disk_estimate(frames, len(groups), width, height, fixed[1] if fixed else 48000,
                                                    anchor=grouped and continuation == "anchor")
                 disk += video_disk
@@ -1659,15 +1902,16 @@ class TelaH3Sampler(io.ComfyNode):
                 requirements.append(("weight spill", spill, 0))
             else:
                 disk += width * height * frames * 3
-            if not file_output or return_latent:
+            if not (file_output or latent_only) or return_latent:
                 disk += sampling.latent_length(frames) * (width // 16) * (height // 16) * 24 * 4
             requirements.append(("temporary files", temp, disk))
             volumes = video_io.check_volumes(requirements)
-            if file_output and any("weight spill" in v["labels"] and v["free"] - v["needed"] < model.stat().st_size
-                                   for v in volumes):
+            if (file_output or use_latent_bundle) and any("weight spill" in v["labels"] and v["free"] - v["needed"] < model.stat().st_size
+                                                          for v in volumes):
                 report({"phase": "warning", "message": "Space left for NVMe spill is below the checkpoint size. "
                         "Actual weight spill depends on native residency. Check TELA_SPILL_DIR."})
-            plan_view.update(groups=len(groups), output="video" if file_output else "images",
+            plan_output_label = "latent_only" if latent_only else ("video_stream" if use_stream_decode else ("video" if file_output else "images"))
+            plan_view.update(groups=len(groups), output=plan_output_label,
                              disk_mib=sum(v["needed"] for v in volumes) // sampling.MIB, volumes=volumes)
             total_steps = sum(len(g.plan.windows) for g in groups) * step_count
             report({"phase": "plan", "plan": plan_view, "engine": resources["version"], "gpu": resources.get("gpu"),
@@ -1691,6 +1935,13 @@ class TelaH3Sampler(io.ComfyNode):
             with tempfile.TemporaryDirectory(prefix="comfy-tela-", dir=temp) as job_dir:
                 directory = Path(job_dir)
                 refs, guide_files, audio_files, extras = [], [], [], []
+                media_sig_digest = None
+                if resume_root or use_latent_bundle:
+                    media_sig_digest = backend.media_digest(
+                        pictures, guides, audio_refs, audio_scopes, first, last,
+                        frame_pins, ref_image_size, prompt_refs_opt, fixed,
+                        controlnet["media"] if controlnet is not None else None,
+                    )
                 if not grouped:
                     refs, guide_files, audio_files, extras = backend.write_media(
                         directory, frames, mode, pictures, guides, audio_refs, first, last,
@@ -1760,36 +2011,54 @@ class TelaH3Sampler(io.ComfyNode):
                     "cfg": cfg, "negative_prompt": negative_prompt if cfg > 1 else "",
                     "audio_refs": audio_files, "preview_frames": preview_cfg["preview_frames"] if preview_model else 0,
                     "preview_window_frames": plan.window_frames,
+                    "one_shot": supports_one_shot, "audio_mode": audio_mode,
                 }
                 preview_options = dict(preview_max_resolution=preview_cfg["max_resolution"],
                                        preview_jpeg_quality=preview_cfg["jpeg_quality"])
                 video = None
-                if not file_output:
+                tela_latent_handle = None
+                if not file_output and not use_latent_bundle:
                     result = backend.run_worker(directory, engine, job, plan, report, **preview_options)
                     backfill_step_timings(0, result.get("step_ms"))
                     outputs = backend.outputs(directory, result, frames, fixed, audio_mode=audio_mode)
                 else:
                     job["return_latent"] = return_latent
+                    job["archive_info"] = dict(
+                        engine=engine.version, checkpoint=model.name, video_vae=vae.name,
+                        audio_vae=sound_model.name if sound_model is not None else "",
+                        audio_mode=audio_mode, audio_lock_window=audio_lock or "",
+                        window_frames=plan.window_frames, overlap=plan.overlap,
+                        blend=plan.blend, steps=len(sigmas) - 1 if sigmas is not None else steps,
+                        fixed_soundtrack=fixed is not None,
+                    )
                     if archive_dir:
                         job["archive_latents"] = True
-                        job["archive_info"] = dict(engine=engine.version, checkpoint=model.name, video_vae=vae.name,
-                                                   window_frames=plan.window_frames, overlap=plan.overlap,
-                                                   blend=plan.blend, steps=len(sigmas) - 1 if sigmas is not None else steps,
-                                                   fixed_soundtrack=fixed is not None)
                     target = temp / f"tela-{execution}.mp4"
                     signature = None
-                    if resume_root:
+                    if resume_root or use_latent_bundle:
                         paths = [model, text, vae, sound_model, plato_path, engine.library,
                                  *(p for p, *_ in active_loras), *(p for p, *_ in active_dials)]
+                        if controlnet is not None:
+                            paths.append(Path(controlnet["path"]))
                         # Free VRAM and preview clients vary between retries. Only
                         # render inputs and the actual group grid identify a job.
-                        identity = {k: v for k, v in job.items() if k not in ("options", "preview_frames", "preview_window_frames")}
+                        identity = {
+                            k: v for k, v in job.items()
+                            if k not in ("options", "preview_frames", "preview_window_frames",
+                                         "pictures", "guides", "audio_refs", "archive_info",
+                                         "return_latent", "archive_latents", "one_shot")
+                        }
                         identity["options"] = ["preview=off" if opt.startswith("preview=") else opt
-                                               for opt in options if not opt.startswith(("vram-budget=", "ram-budget="))]
+                                               for opt in options if not opt.startswith((
+                                                   "vram-budget=", "ram-budget=", "first-frame=", "last-frame=",
+                                                   "control=", "one-shot=", "oneshot=", "decode=",
+                                               ))]
                         signature = {
-                            "version": 2, "engine": engine.version, "continuation": continuation,
-                            "media": backend.media_digest(pictures, guides, audio_refs, audio_scopes, first, last,
-                                                          frame_pins, ref_image_size, prompt_refs_opt, fixed),
+                            "version": 3 if use_latent_bundle else 2,
+                            "engine": engine.version,
+                            "execution_mode": execution_mode,
+                            "continuation": continuation if grouped else "independent",
+                            "media": media_sig_digest,
                             "models": [(str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in paths if p],
                             "render": identity, "prompts": parts,
                             "grid": [(g.offset, g.start, g.skip, g.plan.input_frames) for g in groups],
@@ -1849,7 +2118,7 @@ class TelaH3Sampler(io.ComfyNode):
                                                  **preview_options)
                         backfill_step_timings(step_base, done.get("step_ms"))
                         step_base += done["completed"]
-                        if return_latent:
+                        if return_latent and not settings.get("decode_off"):
                             (workdir / "latent.npy").replace(directory / "latent.npy")
                         gc.collect()
                         return done
@@ -1858,17 +2127,93 @@ class TelaH3Sampler(io.ComfyNode):
                     if fixed is not None:
                         wave, rate = fixed
                         track = wave[0, :, :round(frames * rate / sampling.FPS)].detach().float().cpu().T.numpy(), rate
-                    result, audio_info = video_io.render_groups(
-                        groups, job, parts, directory, target, render_group,
-                        model_management.throw_exception_if_processing_interrupted, resume_root=resume_root,
-                        signature=signature, generated_audio=track is None and audio_mode != "none",
-                        fixed_audio=track, continuation=continuation if grouped else "independent",
-                        archive_dir=archive_dir, extend_audio_lock=track is None and audio_mode == "generate",
-                        extend_latent=use_latent_extend)
-                    if archive_dir:
-                        result["latent_archive"] = f"tela_latents/{execution}/manifest.json"
-                    outputs, video = backend.file_outputs(directory, target, audio_info,
-                                                          return_audio="1" in slots, return_latent=return_latent)
+
+                    if use_latent_bundle:
+                        sig_hash = video_io.signature_digest(signature)
+                        bundle_dir = video_io.bundle_directory(bundle_root, sig_hash)
+
+                        def decode_bridge(latent_file, out_clip):
+                            bridge_dir = directory / f"bridge-decode-{uuid4().hex[:8]}"
+                            bridge_dir.mkdir(parents=True, exist_ok=True)
+                            backend.run_cli_decode(
+                                bridge_dir, engine, [str(latent_file)], out_clip,
+                                device=device, video_vae=vae, audio_vae=None,
+                                vram_cap_mib=plan.vram_cap_mib,
+                                ram_cap_mib=plan.host_cap_mib if ram_budget else 0,
+                            )
+
+                        result, bundle_source = video_io.sample_latent_bundle(
+                            groups, job, parts, directory, bundle_dir, sig_hash, render_group,
+                            model_management.throw_exception_if_processing_interrupted,
+                            continuation=continuation if grouped else "independent",
+                            fixed_audio=track, reuse_cached=bool(reuse_cached_latent),
+                            extend_audio_lock=track is None and audio_mode == "generate",
+                            extend_latent=use_latent_extend,
+                            decode_group_fn=decode_bridge if (grouped and continuation in ("anchor", "overlap_video")) else None,
+                        )
+                        output_root = Path(folder_paths.get_output_directory()).resolve()
+                        manifest_rel = os.path.relpath(bundle_source["manifest_path"], output_root).replace("\\", "/")
+                        result["latent_archive"] = manifest_rel
+                        result["stream_decode"] = use_stream_decode
+                        tela_latent_handle = {
+                            "_kind": "tela_latent",
+                            "manifest_path": str(bundle_source["manifest_path"]),
+                            "bundle_dir": str(bundle_source["directory"]),
+                            "signature_hash": sig_hash,
+                            "width": width,
+                            "height": height,
+                            "frames": frames,
+                            "video_vae_path": str(vae.resolve()),
+                            "audio_vae_path": str(sound_model.resolve()) if sound_model is not None else "",
+                            "video_vae": vae.name,
+                            "audio_vae": sound_model.name if sound_model is not None else "",
+                            "audio_mode": audio_mode,
+                            "fixed_soundtrack": fixed is not None,
+                            "cache_hit": bool(result.get("cache_hit")),
+                        }
+                        latent_out = (
+                            backend.load_comfy_latent(bundle_source["groups"][0]["file"])
+                            if return_latent else None
+                        )
+                        audio_out = None
+                        if file_output:
+                            video, audio_out, _, decode_info = backend.decode_latent_bundle(
+                                directory, engine, bundle_source, target,
+                                device=device, video_vae=vae, audio_vae=sound_model,
+                                vram_cap_mib=plan.vram_cap_mib,
+                                ram_cap_mib=plan.host_cap_mib if ram_budget else 0,
+                                return_audio="1" in slots, return_images=False,
+                                save_base_video=True, report=report,
+                            )
+                            result.update(decode_info)
+                        outputs = (latent_out, audio_out, None)
+                    else:
+                        result, audio_info = video_io.render_groups(
+                            groups, job, parts, directory, target, render_group,
+                            model_management.throw_exception_if_processing_interrupted, resume_root=resume_root,
+                            signature=signature, generated_audio=track is None and audio_mode != "none",
+                            fixed_audio=track, continuation=continuation if grouped else "independent",
+                            archive_dir=archive_dir, extend_audio_lock=track is None and audio_mode == "generate",
+                            extend_latent=use_latent_extend)
+                        if archive_dir:
+                            result["latent_archive"] = f"tela_latents/{execution}/manifest.json"
+                            tela_latent_handle = {
+                                "_kind": "tela_latent",
+                                "manifest_path": str(archive_dir / "manifest.json"),
+                                "bundle_dir": str(archive_dir),
+                                "width": width,
+                                "height": height,
+                                "frames": frames,
+                                "video_vae_path": str(vae.resolve()),
+                                "audio_vae_path": str(sound_model.resolve()) if sound_model is not None else "",
+                                "video_vae": vae.name,
+                                "audio_vae": sound_model.name if sound_model is not None else "",
+                                "audio_mode": audio_mode,
+                                "fixed_soundtrack": fixed is not None,
+                                "cache_hit": False,
+                            }
+                        outputs, video = backend.file_outputs(directory, target, audio_info,
+                                                              return_audio="1" in slots, return_latent=return_latent)
             summary = {**result, "run": execution, "checkpoint": model.name, "gpu": resources.get("gpu"),
                        "width": width, "height": height, "frames": frames, "seed": seed, "sampler": sampler,
                        "scheduler": scheduler, "step_count": step_count, "total_steps": total_steps,
@@ -1884,7 +2229,7 @@ class TelaH3Sampler(io.ComfyNode):
             preview = {"mode": mode, "run": execution, "steps": history, "history": preview_history,
                        "base_windows": preview_base_windows, "plan_windows": plan_view["windows"],
                        "config": preview_cfg, "error": preview_error, "warning": preview_warning}
-            return io.NodeOutput(*outputs, preview, video, summary, ui={"tela": [summary]})
+            return io.NodeOutput(*outputs, preview, video, summary, tela_latent_handle, ui={"tela": [summary]})
         except model_management.InterruptProcessingException:
             report({"phase": "cancelled"})
             raise

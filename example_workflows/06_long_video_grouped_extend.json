@@ -319,7 +319,8 @@
         "auto",
         "off",
         "off",
-        0.0
+        0.0,
+        true
       ]
     },
     {
@@ -442,6 +443,11 @@
           "links": [
             7
           ]
+        },
+        {
+          "name": "tela_latent",
+          "type": "TELA_LATENT",
+          "links": null
         }
       ],
       "title": "Tela H3 Sampler",

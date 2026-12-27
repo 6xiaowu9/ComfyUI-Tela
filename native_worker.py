@@ -275,8 +275,40 @@ def _save_av_latent(path, tensors, metadata):
         save_file(tensors, str(path), metadata=metadata)
 
 
+def _write_extend_latent(directory, job, latent, shape, audio_latent, np):
+    start_idx = int(job["extend_index"])
+    ext_frame_count = job["frames"] - start_idx
+    if ext_frame_count < 5 or (ext_frame_count - 5) % 17 != 0:
+        raise ValueError(f"Extend latent requires 5+17k frames, got {ext_frame_count}.")
+    slice_t = (ext_frame_count - 5) // 17 * 5 + 2
+    start_t = shape[1] - slice_t
+    if start_t < 0 or start_t % 5 != 0:
+        raise ValueError("Extend latent slice is not on an H3 phase-0 boundary.")
+    tensors = {"video": np.ascontiguousarray(latent[:, start_t:, :, :], dtype=np.float32)}
+    if job.get("extend_audio") and audio_latent is not None:
+        want_ticks = (ext_frame_count // 3) * 5
+        if audio_latent.shape[2] >= want_ticks > 0:
+            tensors["audio"] = np.ascontiguousarray(audio_latent[:, :, -want_ticks:], dtype=np.float32)
+    _save_av_latent(directory / "extend.safetensors", tensors,
+                    {"format": "tela_av_latent_v1", "family": "h3"})
+
+
 def _write_outputs(directory, job, output, np, audio_latent=None):
     shape = (24, (job["frames"] - 5) // 17 * 5 + 2, job["height"] // 16, job["width"] // 16)
+    if job.get("decode_off"):
+        if not output.latent or output.latent_floats != math.prod(shape):
+            raise RuntimeError("Tela returned incomplete or mismatched H3 latent.")
+        latent = np.ctypeslib.as_array(output.latent, shape=(output.latent_floats,)).reshape(shape)
+        tensors = {"video": latent}
+        if audio_latent is not None and job.get("save_audio_latent", True):
+            tensors["audio"] = audio_latent
+        _save_av_latent(directory / "latent.safetensors", tensors,
+                        {"format": "tela_av_latent_v1", "family": "h3"})
+        if job.get("return_latent"):
+            np.save(directory / "latent.npy", latent, allow_pickle=False)
+        if job.get("extend_index") is not None and job.get("extend_latent"):
+            _write_extend_latent(directory, job, latent, shape, audio_latent, np)
+        return 0
     if ((output.width, output.height, output.frame_count) != (job["width"], job["height"], job["frames"])
             or not output.frames or not output.latent or output.latent_floats != math.prod(shape)):
         raise RuntimeError("Tela returned incomplete or mismatched H3 frames or latent.")
@@ -314,19 +346,7 @@ def _write_outputs(directory, job, output, np, audio_latent=None):
         start_idx = int(job["extend_index"])
         ext_frame_count = job["frames"] - start_idx
         if job.get("extend_latent"):
-            if ext_frame_count < 5 or (ext_frame_count - 5) % 17 != 0:
-                raise ValueError(f"Extend latent requires 5+17k frames, got {ext_frame_count}.")
-            slice_t = (ext_frame_count - 5) // 17 * 5 + 2
-            start_t = shape[1] - slice_t
-            if start_t < 0 or start_t % 5 != 0:
-                raise ValueError("Extend latent slice is not on an H3 phase-0 boundary.")
-            tensors = {"video": np.ascontiguousarray(latent[:, start_t:, :, :], dtype=np.float32)}
-            if job.get("extend_audio") and audio_latent is not None:
-                want_ticks = (ext_frame_count // 3) * 5
-                if audio_latent.shape[2] >= want_ticks > 0:
-                    tensors["audio"] = np.ascontiguousarray(audio_latent[:, :, -want_ticks:], dtype=np.float32)
-            _save_av_latent(directory / "extend.safetensors", tensors,
-                            {"format": "tela_av_latent_v1", "family": "h3"})
+            _write_extend_latent(directory, job, latent, shape, audio_latent, np)
         else:
             if __package__:
                 from .video_io import encode_extend_clip
@@ -434,6 +454,10 @@ def render(directory, job, api):
     captured = False
     engine = None
     options = list(job["options"])
+    if job.get("decode_off") and not any(opt.startswith("decode=") for opt in options):
+        options.append("decode=off")
+    if job.get("one_shot") and not any(opt.startswith(("one-shot=", "oneshot=")) for opt in options):
+        options.append("one-shot=on")
     preview_index = next((i for i, opt in enumerate(options) if opt.startswith("preview=")), None)
     if preview_index is None or options[preview_index] == "preview=off":
         preview_frames = 0
@@ -567,7 +591,11 @@ def render(directory, job, api):
                       "frames": out_frames, "completed": len(native_times), "step_ms": native_times,
                       "timings_match": timings_match, "peak_mib": round(result.peak_bytes / 1048576)})
             else:
-                need_audio_latent = bool(job.get("archive_latents") or (job.get("extend_latent") and job.get("extend_audio")))
+                need_audio_latent = bool(
+                    (job.get("decode_off") and job.get("save_audio_latent", True))
+                    or job.get("archive_latents")
+                    or (job.get("extend_latent") and job.get("extend_audio"))
+                )
                 audio_latent = _audio_latent(api, engine, np) if need_audio_latent else None
                 rate = _write_outputs(directory, job, result, np, audio_latent)
                 emit({"phase": "done", "open_ms": open_ms, "audio_rate": rate, "completed": len(native_times),

@@ -996,6 +996,228 @@ def outputs(directory, result, frames, fixed_audio, *, audio_mode="generate"):
     return latent, {"waveform": waveform, "sample_rate": rate}, pictures
 
 
+VAE_DECODE_PRECISIONS = ("int8", "int8:bf16", "int4", "fp16")
+VIDEO_CODECS = ("auto", "libx264", "h264_nvenc")
+VIDEO_PIX_FMTS = ("yuv420p", "yuv444p")
+
+
+def _cli_decode_env(runtime):
+    env = dict(runtime.env())
+    for tool, var in (("ffmpeg", "TELA_FFMPEG"), ("ffprobe", "TELA_FFPROBE")):
+        if not env.get(var):
+            try:
+                env[var] = video_io.media_tool(tool)
+            except RuntimeError:
+                pass
+    return env
+
+
+def run_cli_decode(directory, runtime, latent_specs, output_mp4, *, device, video_vae, audio_vae=None,
+                   vae_precision="int8", video_codec="auto", crf=16, pix_fmt="yuv420p", video_preset="",
+                   vram_cap_mib=0, ram_cap_mib=0, report=None):
+    """Stream-decode one or more H3 .safetensors latents via official `tela decode` CLI."""
+    executable = getattr(runtime, "executable", None)
+    if executable is None or not Path(executable).is_file():
+        raise RuntimeError("Tela CLI executable was not found. Update or reinstall Tela 0.6.1+ in Tela Engine Manager.")
+    if vae_precision not in VAE_DECODE_PRECISIONS:
+        raise ValueError(f"Invalid Video VAE decode precision: {vae_precision!r}")
+    if video_codec not in VIDEO_CODECS:
+        raise ValueError(f"Invalid video codec: {video_codec!r}")
+    if pix_fmt not in VIDEO_PIX_FMTS:
+        raise ValueError(f"Invalid pixel format: {pix_fmt!r}")
+    if not 0 <= int(crf) <= 51:
+        raise ValueError(f"CRF must be in [0, 51], got {crf!r}")
+    if not latent_specs:
+        raise ValueError("No latent inputs supplied to Tela CLI decode.")
+
+    directory = Path(directory)
+    output_mp4 = Path(output_mp4)
+    output_mp4.parent.mkdir(parents=True, exist_ok=True)
+    log_path = directory / "decode.log"
+
+    cmd = [
+        str(executable), "decode",
+        *[str(spec) for spec in latent_specs],
+        "-o", str(output_mp4),
+        "--device", str(int(device)),
+        "--video-vae-decode", str(Path(video_vae).resolve()),
+        "--quant", f"vae-video-dec={vae_precision}",
+        "--video-codec", video_codec,
+        "--crf", str(int(crf)),
+        "--pix-fmt", pix_fmt,
+        "--offline",
+    ]
+    if audio_vae is not None:
+        cmd += ["--audio-vae", str(Path(audio_vae).resolve())]
+    if video_preset:
+        cmd += ["--video-preset", str(video_preset).strip()]
+    if vram_cap_mib and int(vram_cap_mib) > 0:
+        cmd += ["--vram-budget", f"{int(vram_cap_mib)}mb"]
+    if ram_cap_mib and int(ram_cap_mib) > 0:
+        cmd += ["--ram-budget", f"{int(ram_cap_mib)}mb"]
+
+    if report is not None:
+        report({"phase": "decode", "total": len(latent_specs)})
+    started = time.monotonic()
+    process_settings = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
+    with log_path.open("wb") as decode_log:
+        process = subprocess.Popen(
+            cmd, cwd=runtime.root, env=_cli_decode_env(runtime),
+            stdout=decode_log, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, **process_settings,
+        )
+        try:
+            while process.poll() is None:
+                model_management.throw_exception_if_processing_interrupted()
+                time.sleep(0.075)
+        finally:
+            _stop(process)
+
+    if process.returncode or not output_mp4.is_file():
+        detail = _tail(log_path)
+        LOGGER.error("Tela CLI decode failed:\n%s", detail)
+        last = next((line.strip() for line in reversed(detail.splitlines()) if line.strip()), "")
+        reason = memory_failure(detail)
+        if reason:
+            raise WorkerMemoryError(reason, last)
+        raise RuntimeError(
+            f"Tela CLI decode exited with code {process.returncode}: {last or 'No output video was created.'}"
+        )
+    return {
+        "decode_ms": round((time.monotonic() - started) * 1000),
+        "log": str(log_path),
+        "codec": video_codec,
+        "vae_precision": vae_precision,
+    }
+
+
+def decode_latent_bundle(directory, runtime, bundle_source, target_mp4, *, device, video_vae, audio_vae=None,
+                         vae_precision="int8", video_codec="auto", crf=16, pix_fmt="yuv420p", video_preset="",
+                         vram_cap_mib=0, ram_cap_mib=0, override_audio=None, return_audio=False,
+                         return_images=False, save_base_video=False, report=None):
+    """Stream-decode a Latent Bundle (manifest or single safetensors) into ComfyUI VIDEO / optional AUDIO & IMAGES."""
+    from comfy_api.latest import InputImpl
+
+    interrupt = model_management.throw_exception_if_processing_interrupted
+    directory = Path(directory)
+    target_mp4 = Path(target_mp4)
+    groups = bundle_source["groups"]
+    if not groups:
+        raise ValueError("Latent bundle contains no latent segments.")
+
+    use_override_audio = override_audio is not None
+    use_bundle_soundtrack = (not use_override_audio) and bundle_source.get("soundtrack") is not None
+    has_audio_latent = any(g.get("audio_latent") for g in groups)
+    effective_audio_vae = None if (use_override_audio or use_bundle_soundtrack or not has_audio_latent) else audio_vae
+
+    needs_mux = use_override_audio or use_bundle_soundtrack
+    raw_mp4 = directory / "decoded-raw.mp4" if needs_mux else target_mp4
+
+    can_single_pass = len(groups) == 1 or all(video_io.is_tela_stitch_overlap(g["skip"]) for g in groups[1:])
+    total_decode_ms = 0
+    if can_single_pass:
+        specs = [str(groups[0]["file"])]
+        for group in groups[1:]:
+            specs.append(f"{group['file']}:overlap={int(group['skip'])}")
+        info = run_cli_decode(
+            directory, runtime, specs, raw_mp4,
+            device=device, video_vae=video_vae, audio_vae=effective_audio_vae,
+            vae_precision=vae_precision, video_codec=video_codec, crf=crf, pix_fmt=pix_fmt,
+            video_preset=video_preset, vram_cap_mib=vram_cap_mib, ram_cap_mib=ram_cap_mib, report=report,
+        )
+        total_decode_ms = info["decode_ms"]
+    else:
+        clips = []
+        for idx, group in enumerate(groups):
+            interrupt()
+            seg_dir = directory / f"seg-{idx}"
+            seg_dir.mkdir(parents=True, exist_ok=True)
+            seg_raw = seg_dir / f"raw-{idx}.mp4"
+            seg_audio_vae = effective_audio_vae if group.get("audio_latent") else None
+            info = run_cli_decode(
+                seg_dir, runtime, [str(group["file"])], seg_raw,
+                device=device, video_vae=video_vae, audio_vae=seg_audio_vae,
+                vae_precision=vae_precision, video_codec=video_codec, crf=crf, pix_fmt=pix_fmt,
+                video_preset=video_preset, vram_cap_mib=vram_cap_mib, ram_cap_mib=ram_cap_mib, report=report,
+            )
+            total_decode_ms += info["decode_ms"]
+            seg_trim = directory / f"clip-{idx}.mp4"
+            video_io.trim_clip_leading_frames(seg_raw, int(group["skip"]), seg_trim, interrupt, crf=crf, pix_fmt=pix_fmt)
+            clips.append(seg_trim)
+        listing = directory / "concat.txt"
+        listing.write_text("".join(f"file {clip.name}\n" for clip in clips), encoding="ascii")
+        partial = raw_mp4.with_name(f"{raw_mp4.stem}.concat{raw_mp4.suffix}")
+        try:
+            video_io._run([
+                video_io.media_tool("ffmpeg"), "-v", "error", "-nostdin", "-y",
+                "-f", "concat", "-safe", "1", "-i", str(listing),
+                "-c", "copy", "-movflags", "+faststart", str(partial),
+            ], interrupt)
+            partial.replace(raw_mp4)
+        finally:
+            partial.unlink(missing_ok=True)
+
+    if use_override_audio:
+        waveform, rate = audio_tensor(override_audio)
+        samples_arr = waveform[0, :, :round(bundle_source["frames"] * rate / FPS)].detach().float().cpu().T.numpy()
+        pcm_path = directory / "override.pcm"
+        try:
+            with pcm_path.open("wb") as out_pcm:
+                video_io.write_pcm(out_pcm, samples_arr, rate, 0, 0, bundle_source["frames"])
+            video_io.remux_video_with_pcm(raw_mp4, pcm_path, rate, samples_arr.shape[1], target_mp4, interrupt)
+        finally:
+            pcm_path.unlink(missing_ok=True)
+    elif use_bundle_soundtrack:
+        video_io.remux_video_with_pcm(
+            raw_mp4, bundle_source["soundtrack"],
+            bundle_source["soundtrack_rate"], bundle_source["soundtrack_channels"],
+            target_mp4, interrupt,
+        )
+
+    if save_base_video and bundle_source.get("manifest_path"):
+        video_io.update_bundle_decoded_video(bundle_source["directory"], target_mp4, interrupt)
+
+    audio_out = None
+    if return_audio:
+        extracted = video_io.extract_video_audio(target_mp4, directory / "decoded-audio.pcm", interrupt)
+        if extracted is not None:
+            pcm_path, rate, channels = extracted
+            try:
+                samples = np.fromfile(pcm_path, dtype="<f4").reshape(-1, channels)
+                audio_out = {"waveform": torch.from_numpy(samples.T).unsqueeze(0).contiguous(), "sample_rate": rate}
+                del samples
+            finally:
+                _try_unlink(pcm_path)
+
+    images_out = None
+    if return_images:
+        rgb = video_io.extract_frames_rgb(
+            target_mp4, 0, bundle_source["frames"], bundle_source["width"], bundle_source["height"], interrupt,
+        )
+        pictures = torch.empty(rgb.shape, dtype=torch.float32)
+        for start in range(0, rgb.shape[0], 16):
+            end = min(rgb.shape[0], start + 16)
+            pictures[start:end].copy_(torch.from_numpy(np.array(rgb[start:end], copy=True))).div_(255.0)
+        del rgb
+        images_out = pictures
+
+    video_out = InputImpl.VideoFromFile(str(target_mp4))
+    return video_out, audio_out, images_out, {
+        "decode_ms": total_decode_ms,
+        "codec": video_codec,
+        "vae_precision": vae_precision,
+        "streamed": True,
+        "single_pass_stitch": can_single_pass,
+        "segments": len(groups),
+    }
+
+
+def load_comfy_latent(path):
+    """Load the video tensor from a tela_av_latent_v1 .safetensors file into a ComfyUI LATENT dict."""
+    arr = video_io.load_video_latent(path)
+    return {"samples": torch.from_numpy(arr).unsqueeze(0)}
+
+
 def file_outputs(directory, target, audio_info, *, return_audio, return_latent):
     from comfy_api.latest import InputImpl
 

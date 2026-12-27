@@ -234,6 +234,11 @@
           "links": [
             4
           ]
+        },
+        {
+          "name": "tela_latent",
+          "type": "TELA_LATENT",
+          "links": null
         }
       ],
       "title": "Tela H3 Sampler",

@@ -31,11 +31,32 @@
 | Guidance (`guidance`) | 可选（需 Tela 0.5.21+，仅单窗）。连接 **Tela Guidance**，启用可组合 CFG 引导（`--guidance`）与跳层引导（`--slg`）。 |
 | Advanced Options (`advanced_options`) | 可选。连接 **Tela Advanced Options**，覆盖 `Sampler`、`Window Count`、`Reference Selection`、`Audio Mode`、`Output Mode`、显存/内存预算与预留、CFG、仅连线口 Negative Prompt、Shift、量化开关、Spark Reblock Reuse、Plato Key、关键帧释放、Prompt-Only Refs、参考视频音频项及分组断点续跑/OOM 重试。 |
 
-输出槽位依次为：**Video Latent**（`0`）、**Audio**（`1`）、**Images**（`2`）、**Live Preview**（`3`）、**Video**（`4`）和 **Render Info**（`5`）。将 **Render Info**（`5`）接到 **Tela Render Info** 可查看推断的参考模式、实时阶段进度、资源估算、窗口切分表与警告信息；模型 `.comfy_quant` 检查与修复位于独立节点 **Tela Model Inspector**。
+输出槽位依次为：**Video Latent**（`0`）、**Audio**（`1`）、**Images**（`2`）、**Live Preview**（`3`）、**Video**（`4`）、**Render Info**（`5`）和 **Tela Latent**（`6`）。将 **Tela Latent**（`6`）接到 **Tela Latent Decode** 即可实现分离式流式解码与同参持久化潜变量缓存；将 **Render Info**（`5`）接到 **Tela Render Info** 可查看推断的参考模式、实时阶段进度、资源估算、窗口切分表与警告信息；模型 `.comfy_quant` 检查与修复位于独立节点 **Tela Model Inspector**。
+
+## Tela Latent Decode
+
+位于 `Tela/H3` 分类下的独立流式解码节点（`ComfyTelaLatentDecode`，需 Tela `0.6.1+` 与官方 `tela` CLI 可执行文件）。支持直接连接 `Tela H3 Sampler` 的 **Tela Latent**（`TELA_LATENT`）输出口，或手动填写 **Latent Path** 指向任意 `manifest.json`、归档目录或 `tela_av_latent_v1` `.safetensors` 文件（支持绝对路径或相对 ComfyUI `output/` 路径）。在干净子进程中调用官方 `tela decode` 分块流式编码（928×1664 RGB 缓存仅约 177 MiB）。
+
+| 输入 | 默认值 | 用法 |
+| --- | --- | --- |
+| Tela Latent · `tela_latent` | — | 可选，接入 `Tela H3 Sampler` 的 `Tela Latent` 句柄；连线时优先于 Latent Path。 |
+| Latent Path · `latent_path` | `""` | 可选，填写历史 `manifest.json`、归档目录或 `.safetensors` 路径（相对 `output/` 或绝对路径），用于崩溃恢复或换参数重解。 |
+| Video VAE · `video_vae` | `(auto from latent)` | 默认自动沿用句柄 / `manifest.json` 记录的 Video VAE，也可在 `models/vae` 中手动覆盖。 |
+| Audio VAE · `audio_vae` | `(auto from latent)` | 默认在存在音频潜变量时自动沿用记录的 Audio VAE（存在外挂/覆盖音轨时自动跳过）。 |
+| Video VAE Precision · `vae_precision` | `int8` | 透传 `--quant vae-video-dec=<精度>`（`int8`、`int8:bf16`、`int4`、`fp16`）。 |
+| Video Codec · `video_codec` | `auto` | 输出 H.264 编码器：`auto`（可用时优先 `h264_nvenc`）、`libx264` 或 `h264_nvenc`。 |
+| CRF · `crf` | `16` | 质量参数（`0–51`；`0` 为无损，`16` 为默认高质量）。 |
+| Pixel Format · `pix_fmt` | `yuv420p` | `yuv420p` 或 `yuv444p`。 |
+| Video Preset · `video_preset` | `""` | 可选 FFmpeg 编码预设（如 `libx264` 用 `medium`/`fast`，`h264_nvenc` 用 `p4`）。 |
+| VRAM Budget (GB) / RAM Budget (GB) | `0.0` | 可选解码进程独立 `--vram-budget` 与 `--ram-budget` 上限（`0` 用引擎默认）。 |
+| Save Base Video To Archive · `save_base_video` | `true` | 解码 manifest 归档时同步更新 `base.mp4` 并将状态标记为 `decoded`。 |
+| Override Soundtrack · `source_audio` | — | 可选外接 `AUDIO` 音轨，以 `-c:v copy` 无损替换视频音轨。 |
+
+输出槽位依次为：**Video**（`0`）、**Audio**（`1`，仅连线时按需提取）、**Images**（`2`，仅连线时按需展开）、**Manifest Path**（`3`）和 **Decode Info**（`4`）。
 
 ## Tela Advanced Options
 
-位于 `Tela/H3` 分类下的可选高级覆盖节点（`ComfyTelaAdvancedOptions`），连到 `Tela H3 Sampler` 或 `Tela Video Dub` 的 **Advanced Options** 输入口即可覆盖下表中的默认值；不连接时使用默认配置（主节点若接入 **Legacy Sampler**，仍优先于此处的 **Sampler**）。全部 24 个输入均为可选，旧版 Python 调用或 API 载荷中直接平铺在 `ComfyTelaH3Sampler` 上的同名字段仍保持兼容。
+位于 `Tela/H3` 分类下的可选高级覆盖节点（`ComfyTelaAdvancedOptions`），连到 `Tela H3 Sampler` 或 `Tela Video Dub` 的 **Advanced Options** 输入口即可覆盖下表中的默认值；不连接时使用默认配置（主节点若接入 **Legacy Sampler**，仍优先于此处的 **Sampler**）。全部 27 个输入均为可选，旧版 Python 调用或 API 载荷中直接平铺在 `ComfyTelaH3Sampler` 上的同名字段仍保持兼容。
 
 | 输入 | 默认值 | 用法 |
 | --- | --- | --- |
@@ -43,7 +64,7 @@
 | Window Count · `window_count` | `match_inputs` | 默认严格按接入的 **Tela Window** 条目数切窗；改为 `auto` 后才允许单窗内用 `||` 自动切分多窗。 |
 | Reference Selection · `reference_selection` | `mentioned` | 默认只提交提示词引用的素材和必要关联素材；切换到 `connected` 会使用已接入的所有参考。 |
 | Audio Mode · `audio_mode` | `generate` | `generate` 生成原生音频；`none` 跳过引擎音频及音频参考（未接 Output Soundtrack 时返回无音轨画面）；`forced` 使用一条参考音频或一个启用了音轨的参考视频作为固定音频条件。 |
-| Output Mode · `output_mode` | `auto` | 默认根据是否连接 **Video** 端口自动切换 `video` 或 `images`。因 `auto` 需在执行期检查下游连线，会关闭上游缓存；需要缓存时请显式设为 `images`。 |
+| Output Mode · `output_mode` | `auto` | `auto` 在仅连 **Tela Latent** 时走 `latent_only`，连 **Video** 时在 Tela 0.6.1+ 自动走两段式流式解码，否则走 `images`。可显式指定 `video`、`video_stream`（强制 Tela 0.6.1+ CLI 流式解码）、`latent_only`（仅采样落盘 Latent Bundle）或 `images`。 |
 | VRAM Budget (GB) · `vram_limit_gb` | `0.0` | `0` 表示使用扣除预留后的可用显存；正值为本次渲染的显存上限（界面会自动按探测到的 GPU 总显存限制最大值）。 |
 | RAM Budget (GB) · `ram_budget_gb` | `0.0` | `0` 沿用 Tela 默认预算（含 `TELA_RAM_BUDGET`）；正值同时限制插件的 RAM 预估并传给引擎的 `ram-budget`（需 Tela 0.5.9+）。可通过本地环境变量 `TELA_SPILL_DIR` 指定权重溢写目录。 |
 | VRAM Reserve (GB) · `video_vram_reserve_gb` | `0.0` | 所有模式下从可用显存中扣除的安全预留。 |
@@ -65,6 +86,7 @@
 | Audio Lock Window · `audio_lock_window` | `""` | 需 Tela 0.5.19+。仅在 `Audio Mode = forced` 时生效，填写 `START-END` 时间区间（如 `0.4s-2.8s` 或 `400ms-2800ms`），只锁定 `[start, end)` 片段并在区间外重新生成环境音与音效。 |
 | Resume Groups · `resume_groups` | `false` | 中断时保留已验证分组到 `__tela/jobs`，便于续跑。 |
 | Retry Group OOM · `retry_group_oom` | `true` | `grouped` 模式下遇到明确的内存分配失败时收紧配置重试一次。 |
+| Reuse Cached Latent · `reuse_cached_latent` | `true` | 参数、模型、参考素材与种子未变时，自动复用 `output/tela_latents/` 下校验通过的 Latent Bundle，跳过 DiT 采样（跨重启有效）。 |
 
 ### 长视频
 

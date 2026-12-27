@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 from contextlib import contextmanager
@@ -316,10 +317,620 @@ def checkpoint(directory, entries):
     pending.replace(directory / "manifest.json")
 
 
+def inspect_av_latent(path):
+    """Return (video_shape, has_audio, metadata) from a tela_av_latent_v1 .safetensors file."""
+    path = Path(path)
+    try:
+        from safetensors import safe_open
+    except ModuleNotFoundError:
+        with path.open("rb") as stream:
+            prefix = stream.read(8)
+            if len(prefix) != 8:
+                raise ValueError(f"Invalid safetensors file (missing header length): {path.name}")
+            size, = struct.unpack("<Q", prefix)
+            header = json.loads(stream.read(size).decode("utf-8"))
+        metadata = header.pop("__metadata__", {}) or {}
+        if "video" not in header:
+            raise ValueError(f"Latent file {path.name} is missing the 'video' tensor.")
+        return list(header["video"]["shape"]), "audio" in header, dict(metadata)
+    with safe_open(str(path), framework="np") as tensors:
+        keys = set(tensors.keys())
+        if "video" not in keys:
+            raise ValueError(f"Latent file {path.name} is missing the 'video' tensor.")
+        return list(tensors.get_slice("video").get_shape()), "audio" in keys, dict(tensors.metadata() or {})
+
+
+def load_video_latent(path):
+    """Load the float32 'video' tensor [24, T, H/16, W/16] from a .safetensors latent file."""
+    path = Path(path)
+    try:
+        from safetensors import safe_open
+    except ModuleNotFoundError:
+        with path.open("rb") as stream:
+            size, = struct.unpack("<Q", stream.read(8))
+            header = json.loads(stream.read(size).decode("utf-8"))
+            entry = header.get("video")
+            if not entry or entry.get("dtype") != "F32":
+                raise ValueError(f"Latent file {path.name} has missing or non-F32 'video' tensor.")
+            start, end = entry["data_offsets"]
+            stream.seek(8 + size + start)
+            raw = stream.read(end - start)
+        return np.frombuffer(raw, dtype="<f4").reshape(entry["shape"]).copy()
+    with safe_open(str(path), framework="np") as tensors:
+        return np.array(tensors.get_tensor("video"), dtype=np.float32, copy=True)
+
+
+def h3_frames_from_latent_t(latent_t):
+    """Inverse of sampling.latent_length() on the H3 17n+5 grid (plus 1-frame still)."""
+    if latent_t == 1:
+        return 1
+    if latent_t < 2 or (latent_t - 2) % 5 != 0:
+        raise ValueError(f"Invalid H3 video latent temporal length: {latent_t}")
+    return (latent_t - 2) // 5 * 17 + 5
+
+
+def is_tela_stitch_overlap(frames):
+    """Return True when overlap frames can be passed to `tela decode :overlap=N` (5+17k)."""
+    return isinstance(frames, int) and frames >= 5 and (frames - 5) % 17 == 0
+
+
+def signature_digest(signature):
+    return hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def write_manifest_atomic(directory, manifest):
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    pending = directory / "manifest.tmp"
+    pending.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    pending.replace(directory / "manifest.json")
+
+
+def read_manifest(path):
+    path = Path(path)
+    manifest_file = path / "manifest.json" if path.is_dir() else path
+    if not manifest_file.is_file():
+        return None
+    try:
+        data = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def bundle_directory(archive_root, signature_hash):
+    """Map a 64-hex signature digest to a stable directory under archive_root."""
+    archive_root = Path(archive_root)
+    short = archive_root / signature_hash[:16]
+    existing = read_manifest(short)
+    if existing is not None and existing.get("signature_hash") not in (None, signature_hash):
+        return archive_root / signature_hash
+    return short
+
+
+def resolve_bundle_source(raw_path, output_root=None):
+    """Resolve a manifest.json, bundle directory, or .safetensors path into a normalized decode descriptor."""
+    text = str(raw_path or "").strip()
+    if not text:
+        raise ValueError("Specify a Tela latent manifest.json, bundle directory, or .safetensors path.")
+    candidate = Path(text).expanduser()
+    if not candidate.is_absolute() and output_root is not None:
+        rel = Path(output_root) / candidate
+        if rel.exists():
+            candidate = rel
+    candidate = candidate.resolve()
+    if not candidate.exists():
+        raise ValueError(f"Tela latent path not found: {candidate}")
+
+    if candidate.is_dir() or candidate.name.lower().endswith(".json"):
+        manifest_path = (candidate / "manifest.json") if candidate.is_dir() else candidate
+        manifest = read_manifest(manifest_path)
+        if not manifest or not isinstance(manifest.get("groups"), list) or not manifest["groups"]:
+            raise ValueError(f"Invalid or empty Tela latent manifest: {manifest_path}")
+        bundle_dir = manifest_path.parent
+        groups = []
+        for entry in manifest["groups"]:
+            rel_file = entry.get("file")
+            if not rel_file:
+                raise ValueError(f"Manifest group entry is missing 'file': {manifest_path}")
+            fpath = (bundle_dir / rel_file).resolve()
+            if not fpath.is_file():
+                raise ValueError(f"Latent file referenced by manifest is missing: {fpath}")
+            vshape, has_audio, _ = inspect_av_latent(fpath)
+            if len(vshape) != 4 or vshape[0] != 24:
+                raise ValueError(f"Unexpected H3 latent shape {vshape} in {fpath.name}.")
+            groups.append({
+                "file": fpath,
+                "frames": int(entry.get("frames") or h3_frames_from_latent_t(vshape[1])),
+                "skip": int(entry.get("skip") or 0),
+                "start_frame": int(entry.get("start_frame") or 0),
+                "audio_latent": bool(entry.get("audio_latent", has_audio)),
+                "sha256": entry.get("sha256", ""),
+            })
+        soundtrack_rel = manifest.get("soundtrack")
+        soundtrack_path = (bundle_dir / soundtrack_rel).resolve() if soundtrack_rel else None
+        if soundtrack_path is not None and not soundtrack_path.is_file():
+            soundtrack_path = None
+        return {
+            "kind": "manifest",
+            "directory": bundle_dir,
+            "manifest_path": manifest_path,
+            "manifest": manifest,
+            "groups": groups,
+            "width": int(manifest["width"]),
+            "height": int(manifest["height"]),
+            "frames": int(manifest["frames"]),
+            "video_vae": str(manifest.get("video_vae") or ""),
+            "audio_vae": str(manifest.get("audio_vae") or ""),
+            "audio_mode": str(manifest.get("audio_mode") or "generate"),
+            "fixed_soundtrack": bool(manifest.get("fixed_soundtrack")),
+            "soundtrack": soundtrack_path,
+            "soundtrack_rate": int(manifest.get("soundtrack_rate") or 0),
+            "soundtrack_channels": int(manifest.get("soundtrack_channels") or 0),
+            "audio_lock_window": str(manifest.get("audio_lock_window") or ""),
+        }
+
+    if candidate.suffix.lower() != ".safetensors":
+        raise ValueError(f"Expected a manifest.json, bundle folder, or .safetensors file, got: {candidate.name}")
+    vshape, has_audio, _ = inspect_av_latent(candidate)
+    if len(vshape) != 4 or vshape[0] != 24:
+        raise ValueError(f"Unexpected H3 video latent shape {vshape} in {candidate.name}.")
+    frames = h3_frames_from_latent_t(vshape[1])
+    height = vshape[2] * 16
+    width = vshape[3] * 16
+    return {
+        "kind": "safetensors",
+        "directory": candidate.parent,
+        "manifest_path": None,
+        "manifest": None,
+        "groups": [{
+            "file": candidate,
+            "frames": frames,
+            "skip": 0,
+            "start_frame": 0,
+            "audio_latent": has_audio,
+            "sha256": "",
+        }],
+        "width": width,
+        "height": height,
+        "frames": frames,
+        "video_vae": "",
+        "audio_vae": "",
+        "audio_mode": "generate" if has_audio else "none",
+        "fixed_soundtrack": False,
+        "soundtrack": None,
+        "soundtrack_rate": 0,
+        "soundtrack_channels": 0,
+        "audio_lock_window": "",
+    }
+
+
+def validate_bundle_cache(directory, signature_hash, groups, seed, width, height, interrupt, *,
+                          expected_fixed_soundtrack=False):
+    """Validate cached latent groups on disk. Returns (valid_group_entries, is_complete)."""
+    directory = Path(directory)
+    manifest = read_manifest(directory)
+    if not manifest or manifest.get("signature_hash") != signature_hash:
+        return [], False
+    if (manifest.get("width") != width or manifest.get("height") != height
+            or not isinstance(manifest.get("groups"), list)):
+        return [], False
+    if bool(manifest.get("fixed_soundtrack")) != bool(expected_fixed_soundtrack):
+        return [], False
+    if expected_fixed_soundtrack:
+        st_name = manifest.get("soundtrack")
+        if not st_name or not (directory / st_name).is_file():
+            return [], False
+    valid = []
+    for index, (group, entry) in enumerate(zip(groups, manifest["groups"])):
+        interrupt()
+        if not isinstance(entry, dict):
+            break
+        expected_name = f"latent-{index}.safetensors"
+        expected_seed = str((seed + group.offset) % (1 << 64))
+        if (entry.get("file") != expected_name
+                or entry.get("start_frame") != group.start
+                or entry.get("frames") != group.plan.input_frames
+                or entry.get("skip") != group.skip
+                or str(entry.get("seed")) != expected_seed):
+            break
+        fpath = directory / expected_name
+        if not fpath.is_file() or fpath.is_symlink():
+            break
+        if entry.get("sha256") != digest(fpath):
+            break
+        expected_shape = [24, latent_length(group.plan.input_frames), height // 16, width // 16]
+        try:
+            vshape, _, _ = inspect_av_latent(fpath)
+        except (ValueError, OSError):
+            break
+        if vshape != expected_shape:
+            break
+        valid.append(entry)
+    is_complete = (len(valid) == len(groups)
+                   and manifest.get("status") in ("sampled", "decoded"))
+    return valid, is_complete
+
+
+def remux_video_with_pcm(video_path, pcm_path, rate, channels, target, interrupt):
+    """Losslessly copy video bitstream and mux raw f32le PCM into target MP4."""
+    target = Path(target)
+    partial = target.with_name(f"{target.stem}.mux{target.suffix}")
+    try:
+        args = [
+            media_tool("ffmpeg"), "-v", "error", "-nostdin", "-y",
+            "-i", str(video_path),
+            "-f", "f32le", "-ar", str(int(rate)), "-ac", str(int(channels)), "-i", str(pcm_path),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-shortest", "-movflags", "+faststart",
+            str(partial),
+        ]
+        _run(args, interrupt)
+        interrupt()
+        partial.replace(target)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def extract_video_audio(video_path, pcm_path, interrupt):
+    """Extract audio stream from video_path to f32le stereo PCM. Returns (pcm_path, rate, channels) or None."""
+    info_raw = _run([
+        media_tool("ffprobe"), "-v", "error", "-select_streams", "a:0",
+        "-show_entries", "stream=sample_rate,channels", "-of", "json", str(video_path),
+    ], interrupt)
+    streams = json.loads(info_raw).get("streams") or []
+    if not streams:
+        return None
+    rate = int(streams[0].get("sample_rate") or 0)
+    if rate <= 0:
+        return None
+    channels = 2
+    _run([
+        media_tool("ffmpeg"), "-v", "error", "-nostdin", "-y",
+        "-i", str(video_path), "-vn", "-ac", str(channels), "-ar", str(rate),
+        "-f", "f32le", str(pcm_path),
+    ], interrupt)
+    return Path(pcm_path), rate, channels
+
+
+def extract_frame_png(video_path, frame_index, output_png, interrupt):
+    """Extract a single frame at 0-based frame_index from video_path into PNG."""
+    _run([
+        media_tool("ffmpeg"), "-v", "error", "-nostdin", "-y",
+        "-i", str(video_path),
+        "-vf", f"select=eq(n\\,{int(frame_index)})",
+        "-vsync", "0", "-frames:v", "1",
+        str(output_png),
+    ], interrupt)
+
+
+def extract_frames_rgb(video_path, start_frame, count, width, height, interrupt):
+    """Decode [start_frame, start_frame+count) from video_path into a uint8 [N, H, W, 3] array."""
+    args = [media_tool("ffmpeg"), "-v", "error", "-nostdin", "-i", str(video_path)]
+    if start_frame > 0:
+        args += ["-vf", f"select=gte(n\\,{int(start_frame)})", "-vsync", "0"]
+    if count > 0:
+        args += ["-frames:v", str(int(count))]
+    args += ["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+    frame_bytes = width * height * 3
+    chunks = []
+    with tempfile.TemporaryFile() as err_log, subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err_log) as proc:
+        try:
+            while True:
+                interrupt()
+                block = proc.stdout.read(max(frame_bytes, 1024 * 1024))
+                if not block:
+                    break
+                chunks.append(block)
+            rc = proc.wait()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        if rc:
+            err_log.seek(0)
+            detail = err_log.read(4096).decode(errors="replace")
+            raise RuntimeError(f"FFmpeg frame extraction failed: {detail}")
+    raw = b"".join(chunks)
+    if not raw or len(raw) % frame_bytes != 0:
+        raise RuntimeError(f"Unexpected RGB frame byte count ({len(raw)}) extracting from {Path(video_path).name}.")
+    n_frames = len(raw) // frame_bytes
+    return np.frombuffer(raw, dtype=np.uint8).reshape(n_frames, height, width, 3).copy()
+
+
+def trim_clip_leading_frames(src_video, skip_frames, dst_video, interrupt, *, crf=16, pix_fmt="yuv420p"):
+    """Drop leading skip_frames cleanly when a grouped clip cannot be latent-stitched."""
+    if skip_frames <= 0:
+        shutil.copyfile(src_video, dst_video)
+        return
+    start_s = f"{skip_frames / FPS:.6f}"
+    args = [
+        media_tool("ffmpeg"), "-v", "error", "-nostdin", "-y",
+        "-i", str(src_video),
+        "-vf", f"select=gte(n\\,{int(skip_frames)}),setpts=PTS-STARTPTS",
+        "-af", f"atrim=start={start_s},asetpts=PTS-STARTPTS",
+        "-c:v", "libx264", "-crf", str(int(crf)), "-pix_fmt", pix_fmt,
+        "-c:a", "aac", "-b:a", "192k",
+        str(dst_video),
+    ]
+    try:
+        _run(args, interrupt)
+    except RuntimeError:
+        # Silent clip without audio stream
+        _run([
+            media_tool("ffmpeg"), "-v", "error", "-nostdin", "-y",
+            "-i", str(src_video),
+            "-vf", f"select=gte(n\\,{int(skip_frames)}),setpts=PTS-STARTPTS",
+            "-an", "-c:v", "libx264", "-crf", str(int(crf)), "-pix_fmt", pix_fmt,
+            str(dst_video),
+        ], interrupt)
+
+
+def update_bundle_decoded_video(bundle_dir, video_path, interrupt):
+    """Copy decoded MP4 to bundle_dir/base.mp4 and mark manifest status='decoded'."""
+    bundle_dir = Path(bundle_dir)
+    manifest = read_manifest(bundle_dir)
+    if manifest is None:
+        return
+    interrupt()
+    pending = bundle_dir / "base.tmp.mp4"
+    try:
+        shutil.copyfile(video_path, pending)
+        pending.replace(bundle_dir / "base.mp4")
+    finally:
+        pending.unlink(missing_ok=True)
+    manifest["video"] = "base.mp4"
+    manifest["status"] = "decoded"
+    write_manifest_atomic(bundle_dir, manifest)
+
+
+def _slice_extend_latent_file(src_latent, dst_ext, total_frames, next_offset):
+    """Slice trailing overlap frames from a full latent.safetensors into extend.safetensors."""
+    arr = load_video_latent(src_latent)
+    ext_frames = total_frames - next_offset
+    slice_t = latent_length(ext_frames)
+    start_t = arr.shape[1] - slice_t
+    if start_t < 0 or start_t % 5 != 0:
+        raise ValueError("Extend latent slice is not on an H3 phase-0 boundary.")
+    tensors = {"video": np.ascontiguousarray(arr[:, start_t:, :, :], dtype=np.float32)}
+    if __package__:
+        from . import native_worker as _nw
+    else:
+        import native_worker as _nw
+    _nw._save_av_latent(dst_ext, tensors, {"format": "tela_av_latent_v1", "family": "h3"})
+
+
+def sample_latent_bundle(groups, job, parts, directory, bundle_dir, signature_hash, render, interrupt, *,
+                         continuation="independent", fixed_audio=None, reuse_cached=True,
+                         extend_audio_lock=False, extend_latent=False, decode_group_fn=None):
+    """Sample all groups with decode=off into a unified persistent Latent Bundle (manifest.json + latent-*.safetensors).
+
+    When reuse_cached=True and the bundle on disk matches signature_hash with valid SHA-256 hashes,
+    completed groups (or the entire render) are reused without re-running DiT sampling.
+    """
+    bundle_dir = Path(bundle_dir)
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    anchor = continuation == "anchor"
+    overlap = continuation == "overlap_video"
+    extend = continuation == "extend"
+    use_extend_latent = bool(extend and extend_latent)
+    has_fixed_audio = fixed_audio is not None
+
+    with locked_job(bundle_dir):
+        if reuse_cached:
+            valid_entries, is_complete = validate_bundle_cache(
+                bundle_dir, signature_hash, groups, job["seed"], job["width"], job["height"], interrupt,
+                expected_fixed_soundtrack=has_fixed_audio,
+            )
+        else:
+            valid_entries, is_complete = [], False
+
+        if is_complete:
+            manifest = read_manifest(bundle_dir)
+            summary = {
+                "phase": "done",
+                "cache_hit": True,
+                "peak_mib": max((int(e.get("peak_mib", 0)) for e in valid_entries), default=0),
+                "min_free_mib": {},
+                "group_stats": [
+                    {k: v for k, v in e.items() if k != "sha256"} for e in valid_entries
+                ],
+                "groups": len(groups),
+                "resumed": len(valid_entries),
+                "audio_rate": int(manifest.get("soundtrack_rate") or 0),
+                "manifest_path": str(bundle_dir / "manifest.json"),
+            }
+            return summary, resolve_bundle_source(bundle_dir / "manifest.json")
+
+        soundtrack_name = None
+        soundtrack_rate = 0
+        soundtrack_channels = 0
+        if has_fixed_audio:
+            samples, rate = fixed_audio
+            soundtrack_name = "soundtrack.pcm"
+            soundtrack_rate = int(rate)
+            soundtrack_channels = int(samples.shape[1] if samples.ndim == 2 else 1)
+            pending_pcm = bundle_dir / "soundtrack.pcm.tmp"
+            try:
+                with pending_pcm.open("wb") as out_pcm:
+                    write_pcm(out_pcm, samples, soundtrack_rate, 0, 0, job["frames"])
+                pending_pcm.replace(bundle_dir / soundtrack_name)
+            finally:
+                pending_pcm.unlink(missing_ok=True)
+
+        base_manifest = {
+            "version": 2,
+            "signature_hash": signature_hash,
+            "status": "sampling",
+            "video": None,
+            "fps": FPS,
+            "frames": job["frames"],
+            "width": job["width"],
+            "height": job["height"],
+            "continuation": continuation,
+            "sampler": job["sampler"],
+            "fixed_soundtrack": has_fixed_audio,
+            "soundtrack": soundtrack_name,
+            "soundtrack_rate": soundtrack_rate,
+            "soundtrack_channels": soundtrack_channels,
+            **job.get("archive_info", {}),
+        }
+
+        entries = list(valid_entries)
+        resumed = len(entries)
+        continuation_files = {}
+
+        # Rebuild continuation bridge artifact for the last resumed group if needed.
+        if resumed > 0 and resumed < len(groups) and (anchor or overlap or extend):
+            prev_idx = resumed - 1
+            prev_latent = bundle_dir / f"latent-{prev_idx}.safetensors"
+            next_offset = groups[resumed].start - groups[prev_idx].start
+            if extend and use_extend_latent:
+                ext_path = bundle_dir / f"extend-{prev_idx}.safetensors"
+                if not ext_path.is_file():
+                    _slice_extend_latent_file(prev_latent, ext_path, groups[prev_idx].plan.input_frames, next_offset)
+                continuation_files[prev_idx] = ext_path
+            elif (anchor or overlap) and decode_group_fn is not None:
+                bridge_clip = directory / f"bridge-{prev_idx}.mp4"
+                decode_group_fn(prev_latent, bridge_clip)
+                if anchor:
+                    anchor_png = directory / f"anchor-{prev_idx}.png"
+                    extract_frame_png(bridge_clip, next_offset, anchor_png, interrupt)
+                    continuation_files[prev_idx] = anchor_png
+                else:
+                    ov_frames = groups[prev_idx].plan.input_frames - next_offset
+                    ov_arr = extract_frames_rgb(bridge_clip, next_offset, ov_frames, job["width"], job["height"], interrupt)
+                    ov_npy = directory / f"overlap-{prev_idx}.npy"
+                    np.save(ov_npy, ov_arr, allow_pickle=False)
+                    continuation_files[prev_idx] = ov_npy
+
+        write_manifest_atomic(bundle_dir, {**base_manifest, "groups": entries})
+
+        for index in range(resumed, len(groups)):
+            interrupt()
+            group = groups[index]
+            length = group.plan.input_frames
+            end = group.offset + len(group.plan.windows)
+            prompts = parts[group.offset:end] if len(groups) > 1 else parts
+            settings = dict(
+                job,
+                frames=length,
+                file_output=True,
+                decode_off=True,
+                save_audio_latent=not has_fixed_audio and job.get("audio_mode", "generate") != "none",
+                skip=group.skip,
+                seed=(job["seed"] + group.offset) % (1 << 64),
+            )
+            if (anchor or overlap or extend) and index + 1 < len(groups):
+                next_offset = groups[index + 1].start - group.start
+                if extend:
+                    settings["extend_index"] = next_offset
+                    settings["extend_latent"] = use_extend_latent
+                    settings["extend_audio"] = bool(extend_audio_lock and extend_audio_aligned(groups[index + 1].skip))
+            if index and anchor:
+                settings["options"] = [*job["options"], f"first-frame={continuation_files[index - 1]}"]
+            if index and overlap:
+                settings["overlap_file"] = str(continuation_files[index - 1])
+            if index and extend:
+                lock_audio = bool(extend_audio_lock and extend_audio_aligned(group.skip))
+                tail = ":tail" if use_extend_latent else ""
+                settings["extend_option"] = (
+                    f"extend={continuation_files[index - 1]}:{group.skip}{tail}" + ("" if lock_audio else ":no-audio")
+                )
+            with tempfile.TemporaryDirectory(dir=directory) as name:
+                work = Path(name)
+                result = render(index, work, settings, prompts)
+                src_latent = work / "latent.safetensors"
+                if not src_latent.is_file():
+                    raise RuntimeError(f"Tela worker did not produce latent.safetensors for group {index + 1}.")
+                vshape, has_audio_latent, _ = inspect_av_latent(src_latent)
+                expected_shape = [24, latent_length(length), job["height"] // 16, job["width"] // 16]
+                if vshape != expected_shape:
+                    raise RuntimeError(f"Unexpected H3 latent shape {vshape} (expected {expected_shape}).")
+                dst_latent = bundle_dir / f"latent-{index}.safetensors"
+                pending_latent = dst_latent.with_suffix(".tmp")
+                try:
+                    shutil.move(src_latent, pending_latent)
+                    pending_latent.replace(dst_latent)
+                finally:
+                    pending_latent.unlink(missing_ok=True)
+                if extend and index + 1 < len(groups):
+                    src_ext = work / "extend.safetensors"
+                    dst_ext = bundle_dir / f"extend-{index}.safetensors"
+                    if src_ext.is_file():
+                        pending_ext = dst_ext.with_suffix(".tmp")
+                        try:
+                            shutil.move(src_ext, pending_ext)
+                            pending_ext.replace(dst_ext)
+                        finally:
+                            pending_ext.unlink(missing_ok=True)
+                    elif use_extend_latent:
+                        next_offset = groups[index + 1].start - group.start
+                        _slice_extend_latent_file(dst_latent, dst_ext, length, next_offset)
+                    continuation_files[index] = dst_ext
+                elif (anchor or overlap) and index + 1 < len(groups):
+                    if decode_group_fn is None:
+                        raise RuntimeError(f"Grouped {continuation} continuation requires a streaming decoder.")
+                    next_offset = groups[index + 1].start - group.start
+                    bridge_clip = directory / f"bridge-{index}.mp4"
+                    decode_group_fn(dst_latent, bridge_clip)
+                    if anchor:
+                        anchor_png = directory / f"anchor-{index}.png"
+                        extract_frame_png(bridge_clip, next_offset, anchor_png, interrupt)
+                        continuation_files[index] = anchor_png
+                    else:
+                        ov_frames = length - next_offset
+                        ov_arr = extract_frames_rgb(bridge_clip, next_offset, ov_frames, job["width"], job["height"], interrupt)
+                        ov_npy = directory / f"overlap-{index}.npy"
+                        np.save(ov_npy, ov_arr, allow_pickle=False)
+                        continuation_files[index] = ov_npy
+                entry = {
+                    "file": dst_latent.name,
+                    "sha256": digest(dst_latent),
+                    "audio_latent": has_audio_latent,
+                    "seed": str(settings["seed"]),
+                    "window_offset": group.offset,
+                    "windows": len(group.plan.windows),
+                    "start_frame": group.start,
+                    "frames": length,
+                    "skip": group.skip,
+                    "output_start": group.start + group.skip,
+                    "output_end_exclusive": group.start + length,
+                    "peak_mib": int(result.get("peak_mib", 0)),
+                    "min_free_mib": result.get("min_free_mib", {}),
+                }
+                for key in ("worker_ms", "startup_ms", "open_ms", "retried", "stage_free_mib"):
+                    if key in result:
+                        entry[key] = result[key]
+                entries.append(entry)
+                write_manifest_atomic(bundle_dir, {**base_manifest, "groups": entries})
+
+        # Clean up temporary extend bridge files once all groups have been sampled.
+        for idx in range(len(groups)):
+            (bundle_dir / f"extend-{idx}.safetensors").unlink(missing_ok=True)
+
+        final_manifest = {**base_manifest, "status": "sampled", "groups": entries}
+        write_manifest_atomic(bundle_dir, final_manifest)
+        observed = [e["min_free_mib"] for e in entries[resumed:] if isinstance(e.get("min_free_mib"), dict)]
+        free_min = {key: min(e[key] for e in observed if key in e) for key in ("ram", "vram")
+                    if any(key in e for e in observed)}
+        summary = {
+            "phase": "done",
+            "cache_hit": False,
+            "peak_mib": max((int(e.get("peak_mib", 0)) for e in entries), default=0),
+            "min_free_mib": free_min,
+            "group_stats": [{k: v for k, v in e.items() if k != "sha256"} for e in entries],
+            "groups": len(groups),
+            "resumed": resumed,
+            "audio_rate": soundtrack_rate,
+            "manifest_path": str(bundle_dir / "manifest.json"),
+        }
+        return summary, resolve_bundle_source(bundle_dir / "manifest.json")
+
+
 def archive_render(dest, video, groups, files, entries, job, continuation, interrupt):
     """Publish the base video and all native tensors together, before deleting recovery data."""
-    from safetensors import safe_open
-
     dest.parent.mkdir(parents=True, exist_ok=True)
     manifest = {"version": 1, "video": "base.mp4", "fps": FPS, "frames": job["frames"],
                 "width": job["width"], "height": job["height"], "continuation": continuation,
@@ -331,10 +942,9 @@ def archive_render(dest, video, groups, files, entries, job, continuation, inter
             interrupt()
             frames = group.plan.input_frames
             expected = [24, latent_length(frames), job["height"] // 16, job["width"] // 16]
-            with safe_open(str(path), framework="np") as tensors:
-                if tensors.get_slice("video").get_shape() != expected:
-                    raise RuntimeError(f"Unexpected H3 latent dimensions in {path.name}.")
-                audio = "audio" in tensors.keys()
+            vshape, audio, _ = inspect_av_latent(path)
+            if vshape != expected:
+                raise RuntimeError(f"Unexpected H3 latent dimensions in {path.name}.")
             output = pending / path.name
             shutil.copyfile(path, output)
             manifest["groups"].append({
